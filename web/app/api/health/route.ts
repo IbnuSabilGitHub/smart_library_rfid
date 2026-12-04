@@ -1,12 +1,30 @@
-import { NextResponse } from "next/server"
+import { jsonNoStore } from "@/lib/api-utils"
+import { getDb } from "@/lib/db"
+import { isTelegramConfigured } from "@/lib/telegram"
+
+export const dynamic = "force-dynamic"
 
 export async function GET() {
-  return NextResponse.json({
-    ok: true,
-    service: "smart-library-umkt-web",
-    preset: "b7PaZO816h",
-    style: "base-vega",
-    base: "base",
-    timestamp: new Date().toISOString(),
-  })
+  try {
+    const db = getDb()
+    db.prepare("SELECT 1 AS ok").get()
+
+    return jsonNoStore({
+      ok: true,
+      service: "smart-library-umkt-web",
+      database: "sqlite-wal",
+      telegram_configured: isTelegramConfigured(),
+      timestamp: new Date().toISOString(),
+    })
+  } catch (error) {
+    console.error("[Health Check Error]", error)
+    return jsonNoStore(
+      {
+        ok: false,
+        service: "smart-library-umkt-web",
+        error: "DATABASE_UNAVAILABLE",
+      },
+      500
+    )
+  }
 }
