@@ -1,0 +1,36 @@
+# Dependencies & Next.js
+node_modules/
+.next/
+out/
+dist/
+npm-debug.log*
+
+# Environment & Secrets (JANGAN pernah commit password Wi-Fi / token Telegram!)
+.env
+.env.*
+!.env.example
+**/secrets.h
+!**/secrets.example.h
+
+# SQLite runtime databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Arduino / ESP32 build artifacts
+build/
+.pio/
+*.bin
+*.elf
+
+# Local agent skills & OS files
+.agents/
+skills-lock.json
+.DS_Store
+Thumbs.db
+*.log
+
+# Soal UAS asli dari dosen (tidak perlu di-commit ke repositori publik)
+UAS_Project_IoT.pdf
