@@ -1,0 +1,1573 @@
+import crypto from "node:crypto"
+
+import {
+  getDb,
+  getLiveActivityBuffer,
+  pushActivityEvent,
+  withImmediateTransaction,
+} from "@/lib/db"
+import {
+  isTelegramConfigured,
+  notifyEnvironmentAlert,
+  notifyEnvironmentRecovery,
+  notifyOverdueReturn,
+} from "@/lib/telegram"
+import type {
+  ActivityEvent,
+  BookRecord,
+  BuzzerPattern,
+  DashboardSnapshot,
+  DeviceMode,
+  DeviceStateSnapshot,
+  DeviceSyncResponse,
+  LedPattern,
+  LoanRecord,
+  LoanStatus,
+  MemberRecord,
+  ScanAction,
+  ScanResponse,
+  TelemetryPoint,
+} from "@/lib/types"
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000
+const LOAN_DURATION_DAYS = 7
+const MAX_ACTIVE_LOANS = 2
+const REGISTRATION_TIMEOUT_SECONDS = 60
+const ONLINE_WINDOW_MS = 15_000
+const TELEGRAM_ALERT_COOLDOWN_MS = 5 * 60 * 1000
+
+export class ServiceError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+interface RawMemberRow {
+  id: number
+  uid_ktp: string
+  nama: string
+  nim: string
+  created_at: string
+  active_loan_count?: number
+}
+
+interface RawBookRow {
+  id: number
+  uid_buku: string
+  judul: string
+  kode_rak: string
+  status: "TERSEDIA" | "DIPINJAM"
+  created_at: string
+  current_borrower_name?: string | null
+  current_borrower_nim?: string | null
+}
+
+interface RawLoanRow {
+  id: number
+  member_id: number
+  book_id: number
+  borrowed_at: string
+  due_at: string
+  returned_at: string | null
+  status: LoanStatus
+  member_nama: string
+  member_nim: string
+  uid_ktp: string
+  book_judul: string
+  book_kode_rak: string
+  uid_buku: string
+}
+
+interface RawTelemetryRow {
+  id: number
+  temperature: number
+  humidity: number
+  is_alert: number
+  recorded_at: string
+}
+
+interface RawDeviceStateRow {
+  id: number
+  mode: DeviceMode
+  mode_expires_at: string | null
+  mute_alarm: number
+  test_buzzer_pending: number
+  humidity_threshold: number
+  temp_threshold: number
+  env_alert_active: number
+  last_alert_sent_at: string | null
+  last_scanned_uid: string | null
+  last_scanned_at: string | null
+  last_seen_at: string | null
+  last_scan_action: ScanAction | null
+  last_oled_title: string | null
+  last_oled_detail: string | null
+  last_buzzer: BuzzerPattern | null
+  last_led: LedPattern | null
+}
+
+function getExpectedApiKey(): string {
+  const key = process.env.DEVICE_API_KEY?.trim()
+  return key && key.length > 0 ? key : "umkt-smart-library-dev-key"
+}
+
+export function verifyDeviceApiKey(request: Request): boolean {
+  const provided = request.headers.get("x-api-key")?.trim() ?? ""
+  const expected = getExpectedApiKey()
+  if (!provided) {
+    return false
+  }
+
+  const providedBuf = Buffer.from(provided, "utf8")
+  const expectedBuf = Buffer.from(expected, "utf8")
+  if (providedBuf.length !== expectedBuf.length) {
+    return false
+  }
+
+  return crypto.timingSafeEqual(providedBuf, expectedBuf)
+}
+
+export function normalizeUid(raw: string): string {
+  const cleaned = raw.trim().replace(/[\s:-]+/g, "").toUpperCase()
+  if (!/^[0-9A-F]{4,20}$/.test(cleaned)) {
+    throw new ServiceError(
+      400,
+      "INVALID_UID",
+      "UID RFID harus berupa 4–20 karakter heksadesimal (0-9, A-F)."
+    )
+  }
+  return cleaned
+}
+
+function truncateOled(text: string, maxLen = 20): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= maxLen) {
+    return trimmed
+  }
+  return `${trimmed.slice(0, maxLen - 3).trimEnd()}...`
+}
+
+function calculateLateDays(dueAtIso: string, referenceMs: number): number {
+  const dueMs = Date.parse(dueAtIso)
+  if (!Number.isFinite(dueMs) || referenceMs <= dueMs) {
+    return 0
+  }
+  return Math.max(1, Math.ceil((referenceMs - dueMs) / MS_PER_DAY))
+}
+
+function getDeviceStateRow(): RawDeviceStateRow {
+  const db = getDb()
+  const row = db
+    .prepare("SELECT * FROM device_state WHERE id = 1")
+    .get() as unknown as RawDeviceStateRow | undefined
+
+  if (!row) {
+    db.prepare("INSERT OR IGNORE INTO device_state (id) VALUES (1)").run()
+    return db
+      .prepare("SELECT * FROM device_state WHERE id = 1")
+      .get() as unknown as RawDeviceStateRow
+  }
+
+  return row
+}
+
+function refreshModeExpiry(nowMs = Date.now()): RawDeviceStateRow {
+  const db = getDb()
+  const state = getDeviceStateRow()
+
+  if (state.mode === "REGISTRASI" && state.mode_expires_at) {
+    const expiresMs = Date.parse(state.mode_expires_at)
+    if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
+      db.prepare(
+        "UPDATE device_state SET mode = 'TRANSAKSI', mode_expires_at = NULL WHERE id = 1"
+      ).run()
+      return {
+        ...state,
+        mode: "TRANSAKSI",
+        mode_expires_at: null,
+      }
+    }
+  }
+
+  return state
+}
+
+function mapDeviceState(
+  row: RawDeviceStateRow,
+  nowMs = Date.now()
+): DeviceStateSnapshot {
+  const lastSeenMs = row.last_seen_at ? Date.parse(row.last_seen_at) : NaN
+  const online =
+    Number.isFinite(lastSeenMs) && nowMs - lastSeenMs <= ONLINE_WINDOW_MS
+
+  let modeRemainingSeconds = 0
+  if (row.mode === "REGISTRASI" && row.mode_expires_at) {
+    const expiresMs = Date.parse(row.mode_expires_at)
+    if (Number.isFinite(expiresMs) && expiresMs > nowMs) {
+      modeRemainingSeconds = Math.ceil((expiresMs - nowMs) / 1000)
+    }
+  }
+
+  return {
+    mode: row.mode,
+    mode_expires_at: row.mode_expires_at,
+    mode_remaining_seconds: modeRemainingSeconds,
+    mute_alarm: Boolean(row.mute_alarm),
+    test_buzzer_pending: Boolean(row.test_buzzer_pending),
+    humidity_threshold: row.humidity_threshold,
+    temp_threshold: row.temp_threshold,
+    env_alert_active: Boolean(row.env_alert_active),
+    last_alert_sent_at: row.last_alert_sent_at,
+    last_scanned_uid: row.last_scanned_uid,
+    last_scanned_at: row.last_scanned_at,
+    last_seen_at: row.last_seen_at,
+    online,
+    last_scan_action: row.last_scan_action,
+    last_oled_title: row.last_oled_title,
+    last_oled_detail: row.last_oled_detail,
+    last_buzzer: row.last_buzzer,
+    last_led: row.last_led,
+    telegram_configured: isTelegramConfigured(),
+  }
+}
+
+export function processTelemetry(
+  temperature: number,
+  humidity: number
+): {
+  recorded_at: string
+  temperature: number
+  humidity: number
+  env_alert_active: boolean
+  mute_alarm: boolean
+  telegram_notified: boolean
+} {
+  if (
+    !Number.isFinite(temperature) ||
+    temperature < -20 ||
+    temperature > 80
+  ) {
+    throw new ServiceError(
+      400,
+      "INVALID_TEMPERATURE",
+      "Nilai suhu harus berada antara -20 dan 80 °C."
+    )
+  }
+
+  if (!Number.isFinite(humidity) || humidity < 0 || humidity > 100) {
+    throw new ServiceError(
+      400,
+      "INVALID_HUMIDITY",
+      "Nilai kelembapan harus berada antara 0 dan 100% RH."
+    )
+  }
+
+  const roundedTemp = Math.round(temperature * 10) / 10
+  const roundedHumidity = Math.round(humidity * 10) / 10
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+
+  let pendingNotification:
+    | {
+        type: "ALERT"
+        humidityThreshold: number
+        tempThreshold: number
+        muted: boolean
+      }
+    | {
+        type: "RECOVERY"
+        humidityThreshold: number
+        tempThreshold: number
+      }
+    | null = null
+
+  const outcome = withImmediateTransaction((db) => {
+    const state = getDeviceStateRow()
+    const isDanger =
+      roundedHumidity >= state.humidity_threshold ||
+      roundedTemp >= state.temp_threshold
+    const isBelowHysteresis =
+      roundedHumidity < state.humidity_threshold - 2.0 &&
+      roundedTemp < state.temp_threshold - 1.0
+
+    let nextAlertActive = state.env_alert_active
+    let nextMuteAlarm = state.mute_alarm
+    let nextLastAlertSentAt = state.last_alert_sent_at
+
+    if (isDanger) {
+      nextAlertActive = 1
+    } else if (state.env_alert_active === 1 && isBelowHysteresis) {
+      nextAlertActive = 0
+      nextMuteAlarm = 0
+    }
+
+    const transitionedToDanger =
+      state.env_alert_active === 0 && nextAlertActive === 1
+    const transitionedToNormal =
+      state.env_alert_active === 1 && nextAlertActive === 0
+
+    if (nextAlertActive === 1) {
+      const lastSentMs = state.last_alert_sent_at
+        ? Date.parse(state.last_alert_sent_at)
+        : NaN
+      const cooldownElapsed =
+        !Number.isFinite(lastSentMs) ||
+        nowMs - lastSentMs >= TELEGRAM_ALERT_COOLDOWN_MS
+
+      if (transitionedToDanger || cooldownElapsed) {
+        nextLastAlertSentAt = nowIso
+        pendingNotification = {
+          type: "ALERT",
+          humidityThreshold: state.humidity_threshold,
+          tempThreshold: state.temp_threshold,
+          muted: Boolean(nextMuteAlarm),
+        }
+      }
+    } else if (transitionedToNormal) {
+      pendingNotification = {
+        type: "RECOVERY",
+        humidityThreshold: state.humidity_threshold,
+        tempThreshold: state.temp_threshold,
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO telemetry (temperature, humidity, is_alert, recorded_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(roundedTemp, roundedHumidity, nextAlertActive, nowIso)
+
+    db.prepare(
+      `DELETE FROM telemetry
+       WHERE id NOT IN (SELECT id FROM telemetry ORDER BY id DESC LIMIT 2000)`
+    ).run()
+
+    db.prepare(
+      `UPDATE device_state
+       SET last_seen_at = ?,
+           env_alert_active = ?,
+           mute_alarm = ?,
+           last_alert_sent_at = ?
+       WHERE id = 1`
+    ).run(nowIso, nextAlertActive, nextMuteAlarm, nextLastAlertSentAt)
+
+    return {
+      recorded_at: nowIso,
+      temperature: roundedTemp,
+      humidity: roundedHumidity,
+      env_alert_active: Boolean(nextAlertActive),
+      mute_alarm: Boolean(nextMuteAlarm),
+      transitionedToDanger,
+      transitionedToNormal,
+    }
+  })
+
+  if (outcome.transitionedToDanger) {
+    pushActivityEvent(
+      "ALERT",
+      "Peringatan iklim ruang koleksi",
+      `Suhu ${roundedTemp.toFixed(1)} °C, Kelembapan ${roundedHumidity.toFixed(1)}% RH melewati ambang batas`,
+      nowIso
+    )
+  } else if (outcome.transitionedToNormal) {
+    pushActivityEvent(
+      "RECOVERY",
+      "Kondisi ruang kembali normal",
+      `Suhu ${roundedTemp.toFixed(1)} °C, Kelembapan ${roundedHumidity.toFixed(1)}% RH di bawah batas histeresis`,
+      nowIso
+    )
+  }
+
+  let telegramNotified = false
+  if (pendingNotification) {
+    const notice = pendingNotification as
+      | {
+          type: "ALERT"
+          humidityThreshold: number
+          tempThreshold: number
+          muted: boolean
+        }
+      | {
+          type: "RECOVERY"
+          humidityThreshold: number
+          tempThreshold: number
+        }
+    telegramNotified = isTelegramConfigured()
+    if (notice.type === "ALERT") {
+      void notifyEnvironmentAlert({
+        temperature: roundedTemp,
+        humidity: roundedHumidity,
+        humidityThreshold: notice.humidityThreshold,
+        tempThreshold: notice.tempThreshold,
+        muted: notice.muted,
+      })
+    } else {
+      void notifyEnvironmentRecovery({
+        temperature: roundedTemp,
+        humidity: roundedHumidity,
+        humidityThreshold: notice.humidityThreshold,
+        tempThreshold: notice.tempThreshold,
+      })
+    }
+  }
+
+  return {
+    recorded_at: outcome.recorded_at,
+    temperature: outcome.temperature,
+    humidity: outcome.humidity,
+    env_alert_active: outcome.env_alert_active,
+    mute_alarm: outcome.mute_alarm,
+    telegram_notified: telegramNotified,
+  }
+}
+
+export function processRfidScan(
+  rawUid: string,
+  rawActiveMemberUid?: string | null
+): ScanResponse {
+  const uid = normalizeUid(rawUid)
+  const activeMemberUid = rawActiveMemberUid?.trim()
+    ? normalizeUid(rawActiveMemberUid)
+    : null
+
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+
+  let overdueNotice: {
+    memberName: string
+    memberNim: string
+    bookTitle: string
+    rackCode: string
+    lateDays: number
+  } | null = null
+
+  const result = withImmediateTransaction((db): ScanResponse => {
+    const state = refreshModeExpiry(nowMs)
+
+    const persistFeedback = (response: ScanResponse): ScanResponse => {
+      db.prepare(
+        `UPDATE device_state
+         SET last_scanned_uid = ?,
+             last_scanned_at = ?,
+             last_seen_at = ?,
+             last_scan_action = ?,
+             last_oled_title = ?,
+             last_oled_detail = ?,
+             last_buzzer = ?,
+             last_led = ?
+         WHERE id = 1`
+      ).run(
+        uid,
+        nowIso,
+        nowIso,
+        response.action,
+        response.oled_title,
+        response.oled_detail,
+        response.buzzer,
+        response.led
+      )
+      return response
+    }
+
+    if (state.mode === "REGISTRASI") {
+      pushActivityEvent(
+        "REGISTER",
+        "UID tertangkap di mode registrasi",
+        `UID ${uid} siap dimasukkan ke formulir anggota atau buku`,
+        nowIso
+      )
+      return persistFeedback({
+        ok: true,
+        action: "REGISTERED_UID",
+        active_member_uid: null,
+        active_member_name: null,
+        oled_title: "UID Terkirim",
+        oled_detail: truncateOled(uid),
+        buzzer: "SHORT_1",
+        led: "GREEN_BLINK",
+        message: "UID berhasil dikirim ke formulir registrasi web.",
+      })
+    }
+
+    const member = db
+      .prepare("SELECT * FROM members WHERE uid_ktp = ?")
+      .get(uid) as unknown as RawMemberRow | undefined
+
+    const book = db
+      .prepare("SELECT * FROM books WHERE uid_buku = ?")
+      .get(uid) as unknown as RawBookRow | undefined
+
+    const activeMember = activeMemberUid
+      ? (db
+          .prepare("SELECT * FROM members WHERE uid_ktp = ?")
+          .get(activeMemberUid) as unknown as RawMemberRow | undefined)
+      : undefined
+
+    // 1. Kartu e-KTP anggota terdaftar dipindai
+    if (member) {
+      if (activeMember && activeMember.uid_ktp === member.uid_ktp) {
+        return persistFeedback({
+          ok: true,
+          action: "SESSION_CANCELLED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Sesi Dibatalkan",
+          oled_detail: truncateOled(member.nama),
+          buzzer: "SHORT_1",
+          led: "GREEN_SOLID",
+          message: `Sesi peminjaman ${member.nama} dibatalkan.`,
+        })
+      }
+
+      const activeCountRow = db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+        )
+        .get(member.id) as unknown as { count: number }
+
+      if (activeCountRow.count >= MAX_ACTIVE_LOANS) {
+        pushActivityEvent(
+          "DENIED",
+          "Peminjaman ditolak (kuota penuh)",
+          `${member.nama} (${member.nim}) sudah meminjam ${activeCountRow.count}/${MAX_ACTIVE_LOANS} buku aktif`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Kuota Penuh (2/2)",
+          oled_detail: truncateOled(member.nama),
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message: `${member.nama} sudah mencapai kuota maksimal ${MAX_ACTIVE_LOANS} buku aktif.`,
+        })
+      }
+
+      return persistFeedback({
+        ok: true,
+        action: "WAIT_BOOK",
+        active_member_uid: member.uid_ktp,
+        active_member_name: member.nama,
+        oled_title: truncateOled(member.nama),
+        oled_detail: "Tap Buku (15 dtk)",
+        buzzer: "SHORT_1",
+        led: "GREEN_BLINK",
+        message: `e-KTP ${member.nama} valid (${activeCountRow.count}/${MAX_ACTIVE_LOANS} buku aktif). Menunggu tag buku.`,
+      })
+    }
+
+    // 2. Tag RFID buku terdaftar dipindai
+    if (book) {
+      if (activeMember) {
+        if (book.status === "DIPINJAM") {
+          pushActivityEvent(
+            "DENIED",
+            "Peminjaman ditolak (buku sedang dipinjam)",
+            `${activeMember.nama} mencoba meminjam "${book.judul}" yang berstatus DIPINJAM`,
+            nowIso
+          )
+          return persistFeedback({
+            ok: false,
+            action: "DENIED",
+            active_member_uid: null,
+            active_member_name: null,
+            oled_title: "Buku Dipinjam",
+            oled_detail: truncateOled(book.judul),
+            buzzer: "FAST_3",
+            led: "RED_SOLID",
+            message: `Buku "${book.judul}" sedang dipinjam anggota lain.`,
+          })
+        }
+
+        const activeCountRow = db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+          )
+          .get(activeMember.id) as unknown as { count: number }
+
+        if (activeCountRow.count >= MAX_ACTIVE_LOANS) {
+          pushActivityEvent(
+            "DENIED",
+            "Peminjaman ditolak (kuota penuh)",
+            `${activeMember.nama} sudah mencapai batas ${MAX_ACTIVE_LOANS} buku aktif`,
+            nowIso
+          )
+          return persistFeedback({
+            ok: false,
+            action: "DENIED",
+            active_member_uid: null,
+            active_member_name: null,
+            oled_title: "Kuota Penuh (2/2)",
+            oled_detail: truncateOled(activeMember.nama),
+            buzzer: "FAST_3",
+            led: "RED_SOLID",
+            message: `Kuota peminjaman ${activeMember.nama} sudah penuh (${MAX_ACTIVE_LOANS}/${MAX_ACTIVE_LOANS}).`,
+          })
+        }
+
+        const dueIso = new Date(
+          nowMs + LOAN_DURATION_DAYS * MS_PER_DAY
+        ).toISOString()
+
+        db.prepare(
+          `INSERT INTO loans (member_id, book_id, borrowed_at, due_at, returned_at, status)
+           VALUES (?, ?, ?, ?, NULL, 'DIPINJAM')`
+        ).run(activeMember.id, book.id, nowIso, dueIso)
+
+        db.prepare("UPDATE books SET status = 'DIPINJAM' WHERE id = ?").run(
+          book.id
+        )
+
+        pushActivityEvent(
+          "BORROW",
+          `Dipinjam: ${book.judul}`,
+          `${activeMember.nama} (${activeMember.nim}), jatuh tempo 7 hari`,
+          nowIso
+        )
+
+        return persistFeedback({
+          ok: true,
+          action: "SUCCESS",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Pinjam Berhasil",
+          oled_detail: truncateOled(book.judul),
+          buzzer: "SHORT_2",
+          led: "GREEN_SOLID",
+          message: `"${book.judul}" berhasil dipinjam oleh ${activeMember.nama}.`,
+        })
+      }
+
+      // Tanpa sesi anggota aktif -> hanya boleh pengembalian otomatis
+      if (book.status === "TERSEDIA") {
+        pushActivityEvent(
+          "DENIED",
+          "Tag buku dipindai tanpa e-KTP",
+          `"${book.judul}" masih berstatus TERSEDIA — tap e-KTP terlebih dahulu`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Tap e-KTP Dulu",
+          oled_detail: truncateOled(book.judul),
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message: `Tap e-KTP anggota terlebih dahulu untuk meminjam "${book.judul}".`,
+        })
+      }
+
+      const activeLoan = db
+        .prepare(
+          `SELECT l.*, m.nama AS member_nama, m.nim AS member_nim
+           FROM loans l
+           JOIN members m ON m.id = l.member_id
+           WHERE l.book_id = ? AND l.status = 'DIPINJAM'
+           ORDER BY l.id DESC
+           LIMIT 1`
+        )
+        .get(book.id) as unknown as
+        | {
+            id: number
+            due_at: string
+            member_nama: string
+            member_nim: string
+          }
+        | undefined
+
+      if (!activeLoan) {
+        db.prepare("UPDATE books SET status = 'TERSEDIA' WHERE id = ?").run(
+          book.id
+        )
+        return persistFeedback({
+          ok: true,
+          action: "SUCCESS",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Dikembalikan",
+          oled_detail: truncateOled(book.judul),
+          buzzer: "SHORT_2",
+          led: "GREEN_SOLID",
+          message: `Status "${book.judul}" disinkronkan kembali ke TERSEDIA.`,
+        })
+      }
+
+      const lateDays = calculateLateDays(activeLoan.due_at, nowMs)
+      const nextLoanStatus: LoanStatus =
+        lateDays > 0 ? "TERLAMBAT" : "DIKEMBALIKAN"
+
+      db.prepare(
+        "UPDATE loans SET returned_at = ?, status = ? WHERE id = ?"
+      ).run(nowIso, nextLoanStatus, activeLoan.id)
+
+      db.prepare("UPDATE books SET status = 'TERSEDIA' WHERE id = ?").run(
+        book.id
+      )
+
+      if (lateDays > 0) {
+        overdueNotice = {
+          memberName: activeLoan.member_nama,
+          memberNim: activeLoan.member_nim,
+          bookTitle: book.judul,
+          rackCode: book.kode_rak,
+          lateDays,
+        }
+
+        pushActivityEvent(
+          "LATE_RETURN",
+          `Pengembalian terlambat ${lateDays} hari`,
+          `${activeLoan.member_nama} mengembalikan "${book.judul}" melewati jatuh tempo`,
+          nowIso
+        )
+
+        return persistFeedback({
+          ok: true,
+          action: "RETURN_LATE",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: `Terlambat ${lateDays} Hr`,
+          oled_detail: truncateOled(book.judul),
+          buzzer: "LONG_1",
+          led: "RED_BLINK",
+          message: `"${book.judul}" dikembalikan terlambat ${lateDays} hari oleh ${activeLoan.member_nama}.`,
+        })
+      }
+
+      pushActivityEvent(
+        "RETURN",
+        `Dikembalikan tepat waktu: ${book.judul}`,
+        `Peminjam ${activeLoan.member_nama} (${activeLoan.member_nim})`,
+        nowIso
+      )
+
+      return persistFeedback({
+        ok: true,
+        action: "SUCCESS",
+        active_member_uid: null,
+        active_member_name: null,
+        oled_title: "Dikembalikan",
+        oled_detail: truncateOled(book.judul),
+        buzzer: "SHORT_2",
+        led: "GREEN_SOLID",
+        message: `"${book.judul}" berhasil dikembalikan tepat waktu oleh ${activeLoan.member_nama}.`,
+      })
+    }
+
+    // 3. UID belum terdaftar di tabel members maupun books
+    pushActivityEvent(
+      "DENIED",
+      "Kartu atau tag tidak terdaftar",
+      `UID ${uid} ditolak di mode transaksi`,
+      nowIso
+    )
+    return persistFeedback({
+      ok: false,
+      action: "DENIED",
+      active_member_uid: null,
+      active_member_name: null,
+      oled_title: "Tidak Terdaftar",
+      oled_detail: truncateOled(uid),
+      buzzer: "FAST_3",
+      led: "RED_SOLID",
+      message: `Kartu atau tag dengan UID ${uid} belum terdaftar di sistem.`,
+    })
+  })
+
+  if (overdueNotice) {
+    void notifyOverdueReturn(overdueNotice)
+  }
+
+  return result
+}
+
+export function syncDevice(): DeviceSyncResponse {
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+
+  return withImmediateTransaction((db) => {
+    const state = refreshModeExpiry(nowMs)
+    const shouldTestBuzzer = Boolean(state.test_buzzer_pending)
+
+    db.prepare(
+      `UPDATE device_state
+       SET last_seen_at = ?,
+           test_buzzer_pending = 0
+       WHERE id = 1`
+    ).run(nowIso)
+
+    return {
+      mode: state.mode,
+      mute_alarm: Boolean(state.mute_alarm),
+      test_buzzer: shouldTestBuzzer,
+      humidity_threshold: state.humidity_threshold,
+      temp_threshold: state.temp_threshold,
+      env_alert_active: Boolean(state.env_alert_active),
+    }
+  })
+}
+
+export interface DeviceControlInput {
+  mode?: DeviceMode
+  mute_alarm?: boolean
+  test_buzzer?: boolean
+  humidity_threshold?: number
+  temp_threshold?: number
+  clear_last_scan?: boolean
+}
+
+export function updateDeviceControl(
+  input: DeviceControlInput,
+  source: "Dashboard" | "Telegram" = "Dashboard"
+): DeviceStateSnapshot {
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const changes: string[] = []
+
+  if (
+    input.mode !== undefined &&
+    input.mode !== "TRANSAKSI" &&
+    input.mode !== "REGISTRASI"
+  ) {
+    throw new ServiceError(
+      400,
+      "INVALID_MODE",
+      "Mode perangkat harus TRANSAKSI atau REGISTRASI."
+    )
+  }
+
+  if (input.humidity_threshold !== undefined) {
+    if (
+      !Number.isFinite(input.humidity_threshold) ||
+      input.humidity_threshold < 30 ||
+      input.humidity_threshold > 95
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_THRESHOLD",
+        "Ambang batas kelembapan harus antara 30% dan 95% RH."
+      )
+    }
+  }
+
+  if (input.temp_threshold !== undefined) {
+    if (
+      !Number.isFinite(input.temp_threshold) ||
+      input.temp_threshold < 15 ||
+      input.temp_threshold > 50
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_THRESHOLD",
+        "Ambang batas suhu harus antara 15 °C dan 50 °C."
+      )
+    }
+  }
+
+  const nextStateRow = withImmediateTransaction((db) => {
+    const current = refreshModeExpiry(nowMs)
+
+    const nextMode = input.mode ?? current.mode
+    let nextModeExpires = current.mode_expires_at
+    if (input.mode === "REGISTRASI") {
+      nextModeExpires = new Date(
+        nowMs + REGISTRATION_TIMEOUT_SECONDS * 1000
+      ).toISOString()
+      changes.push("Mode Registrasi aktif (60 dtk)")
+    } else if (input.mode === "TRANSAKSI") {
+      nextModeExpires = null
+      changes.push("Mode Transaksi aktif")
+    }
+
+    const nextMute =
+      input.mute_alarm !== undefined
+        ? input.mute_alarm
+          ? 1
+          : 0
+        : current.mute_alarm
+    if (input.mute_alarm !== undefined) {
+      changes.push(
+        input.mute_alarm ? "Buzzer alarm disenyapkan" : "Buzzer alarm diaktifkan"
+      )
+    }
+
+    const nextTestBuzzer = input.test_buzzer ? 1 : current.test_buzzer_pending
+    if (input.test_buzzer) {
+      changes.push("Uji buzzer dikirim ke ESP32")
+    }
+
+    const nextHumThreshold =
+      input.humidity_threshold !== undefined
+        ? Math.round(input.humidity_threshold * 10) / 10
+        : current.humidity_threshold
+    const nextTempThreshold =
+      input.temp_threshold !== undefined
+        ? Math.round(input.temp_threshold * 10) / 10
+        : current.temp_threshold
+
+    if (
+      input.humidity_threshold !== undefined ||
+      input.temp_threshold !== undefined
+    ) {
+      changes.push(
+        `Ambang batas diatur ke ${nextHumThreshold.toFixed(0)}% RH / ${nextTempThreshold.toFixed(0)} °C`
+      )
+    }
+
+    const nextScannedUid = input.clear_last_scan ? null : current.last_scanned_uid
+    const nextScannedAt = input.clear_last_scan ? null : current.last_scanned_at
+
+    db.prepare(
+      `UPDATE device_state
+       SET mode = ?,
+           mode_expires_at = ?,
+           mute_alarm = ?,
+           test_buzzer_pending = ?,
+           humidity_threshold = ?,
+           temp_threshold = ?,
+           last_scanned_uid = ?,
+           last_scanned_at = ?
+       WHERE id = 1`
+    ).run(
+      nextMode,
+      nextModeExpires,
+      nextMute,
+      nextTestBuzzer,
+      nextHumThreshold,
+      nextTempThreshold,
+      nextScannedUid,
+      nextScannedAt
+    )
+
+    return getDeviceStateRow()
+  })
+
+  if (changes.length > 0) {
+    pushActivityEvent(
+      "CONTROL",
+      `Kendali jarak jauh (${source})`,
+      changes.join(", "),
+      nowIso
+    )
+  }
+
+  return mapDeviceState(nextStateRow, nowMs)
+}
+
+export function listMembers(): MemberRecord[] {
+  const db = getDb()
+  const rows = db
+    .prepare(
+      `SELECT m.*,
+              COALESCE(SUM(CASE WHEN l.status = 'DIPINJAM' THEN 1 ELSE 0 END), 0) AS active_loan_count
+       FROM members m
+       LEFT JOIN loans l ON l.member_id = m.id
+       GROUP BY m.id
+       ORDER BY m.created_at DESC, m.id DESC`
+    )
+    .all() as unknown as RawMemberRow[]
+
+  return rows.map((row) => ({
+    id: row.id,
+    uid_ktp: row.uid_ktp,
+    nama: row.nama,
+    nim: row.nim,
+    created_at: row.created_at,
+    active_loan_count: Number(row.active_loan_count ?? 0),
+  }))
+}
+
+export function createMember(input: {
+  uid_ktp: string
+  nama: string
+  nim: string
+}): MemberRecord {
+  const uid = normalizeUid(input.uid_ktp)
+  const nama = input.nama.trim()
+  const nim = input.nim.trim()
+
+  if (nama.length < 2 || nama.length > 80) {
+    throw new ServiceError(
+      400,
+      "INVALID_NAME",
+      "Nama mahasiswa harus terdiri dari 2–80 karakter."
+    )
+  }
+
+  if (!/^[A-Za-z0-9._-]{4,24}$/.test(nim)) {
+    throw new ServiceError(
+      400,
+      "INVALID_NIM",
+      "NIM harus terdiri dari 4–24 karakter alfanumerik."
+    )
+  }
+
+  const nowIso = new Date().toISOString()
+
+  const created = withImmediateTransaction((db): MemberRecord => {
+    const bookCollision = db
+      .prepare("SELECT judul FROM books WHERE uid_buku = ?")
+      .get(uid) as unknown as { judul: string } | undefined
+
+    if (bookCollision) {
+      throw new ServiceError(
+        409,
+        "UID_USED_BY_BOOK",
+        `UID ${uid} sudah terdaftar sebagai tag buku "${bookCollision.judul}".`
+      )
+    }
+
+    const existingUid = db
+      .prepare("SELECT nama FROM members WHERE uid_ktp = ?")
+      .get(uid) as unknown as { nama: string } | undefined
+    if (existingUid) {
+      throw new ServiceError(
+        409,
+        "DUPLICATE_UID",
+        `UID e-KTP ${uid} sudah terdaftar atas nama ${existingUid.nama}.`
+      )
+    }
+
+    const existingNim = db
+      .prepare("SELECT nama FROM members WHERE nim = ?")
+      .get(nim) as unknown as { nama: string } | undefined
+    if (existingNim) {
+      throw new ServiceError(
+        409,
+        "DUPLICATE_NIM",
+        `NIM ${nim} sudah terdaftar atas nama ${existingNim.nama}.`
+      )
+    }
+
+    const res = db
+      .prepare(
+        `INSERT INTO members (uid_ktp, nama, nim, created_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(uid, nama, nim, nowIso)
+
+    return {
+      id: Number(res.lastInsertRowid),
+      uid_ktp: uid,
+      nama,
+      nim,
+      created_at: nowIso,
+      active_loan_count: 0,
+    }
+  })
+
+  pushActivityEvent(
+    "REGISTER",
+    `Anggota baru terdaftar: ${nama}`,
+    `NIM ${nim}, UID e-KTP ${uid}`,
+    nowIso
+  )
+
+  return created
+}
+
+export function deleteMember(memberId: number): void {
+  if (!Number.isInteger(memberId) || memberId <= 0) {
+    throw new ServiceError(400, "INVALID_ID", "ID anggota tidak valid.")
+  }
+
+  const deletedName = withImmediateTransaction((db) => {
+    const member = db
+      .prepare("SELECT id, nama FROM members WHERE id = ?")
+      .get(memberId) as unknown as { id: number; nama: string } | undefined
+
+    if (!member) {
+      throw new ServiceError(404, "NOT_FOUND", "Data anggota tidak ditemukan.")
+    }
+
+    const activeLoan = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+      )
+      .get(memberId) as unknown as { count: number }
+
+    if (activeLoan.count > 0) {
+      throw new ServiceError(
+        409,
+        "MEMBER_HAS_ACTIVE_LOANS",
+        `${member.nama} masih memiliki ${activeLoan.count} pinjaman buku aktif.`
+      )
+    }
+
+    db.prepare("DELETE FROM members WHERE id = ?").run(memberId)
+    return member.nama
+  })
+
+  pushActivityEvent(
+    "CONTROL",
+    `Anggota dihapus: ${deletedName}`,
+    "Data anggota dihapus dari direktori",
+    new Date().toISOString()
+  )
+}
+
+export function listBooks(): BookRecord[] {
+  const db = getDb()
+  const rows = db
+    .prepare(
+      `SELECT b.*,
+              m.nama AS current_borrower_name,
+              m.nim AS current_borrower_nim
+       FROM books b
+       LEFT JOIN loans l ON l.book_id = b.id AND l.status = 'DIPINJAM'
+       LEFT JOIN members m ON m.id = l.member_id
+       ORDER BY b.created_at DESC, b.id DESC`
+    )
+    .all() as unknown as RawBookRow[]
+
+  return rows.map((row) => ({
+    id: row.id,
+    uid_buku: row.uid_buku,
+    judul: row.judul,
+    kode_rak: row.kode_rak,
+    status: row.status,
+    created_at: row.created_at,
+    current_borrower_name: row.current_borrower_name ?? null,
+    current_borrower_nim: row.current_borrower_nim ?? null,
+  }))
+}
+
+export function createBook(input: {
+  uid_buku: string
+  judul: string
+  kode_rak: string
+}): BookRecord {
+  const uid = normalizeUid(input.uid_buku)
+  const judul = input.judul.trim()
+  const kodeRak = input.kode_rak.trim().toUpperCase()
+
+  if (judul.length < 2 || judul.length > 120) {
+    throw new ServiceError(
+      400,
+      "INVALID_TITLE",
+      "Judul buku harus terdiri dari 2–120 karakter."
+    )
+  }
+
+  if (kodeRak.length < 2 || kodeRak.length > 24) {
+    throw new ServiceError(
+      400,
+      "INVALID_RACK",
+      "Kode rak harus terdiri dari 2–24 karakter."
+    )
+  }
+
+  const nowIso = new Date().toISOString()
+
+  const created = withImmediateTransaction((db): BookRecord => {
+    const memberCollision = db
+      .prepare("SELECT nama FROM members WHERE uid_ktp = ?")
+      .get(uid) as unknown as { nama: string } | undefined
+
+    if (memberCollision) {
+      throw new ServiceError(
+        409,
+        "UID_USED_BY_MEMBER",
+        `UID ${uid} sudah terdaftar sebagai e-KTP milik ${memberCollision.nama}.`
+      )
+    }
+
+    const existingBook = db
+      .prepare("SELECT judul FROM books WHERE uid_buku = ?")
+      .get(uid) as unknown as { judul: string } | undefined
+
+    if (existingBook) {
+      throw new ServiceError(
+        409,
+        "DUPLICATE_UID",
+        `UID buku ${uid} sudah terdaftar untuk "${existingBook.judul}".`
+      )
+    }
+
+    const res = db
+      .prepare(
+        `INSERT INTO books (uid_buku, judul, kode_rak, status, created_at)
+         VALUES (?, ?, ?, 'TERSEDIA', ?)`
+      )
+      .run(uid, judul, kodeRak, nowIso)
+
+    return {
+      id: Number(res.lastInsertRowid),
+      uid_buku: uid,
+      judul,
+      kode_rak: kodeRak,
+      status: "TERSEDIA",
+      created_at: nowIso,
+      current_borrower_name: null,
+      current_borrower_nim: null,
+    }
+  })
+
+  pushActivityEvent(
+    "REGISTER",
+    `Buku baru ditambahkan: ${judul}`,
+    `Rak ${kodeRak}, UID tag ${uid}`,
+    nowIso
+  )
+
+  return created
+}
+
+export function deleteBook(bookId: number): void {
+  if (!Number.isInteger(bookId) || bookId <= 0) {
+    throw new ServiceError(400, "INVALID_ID", "ID buku tidak valid.")
+  }
+
+  const deletedTitle = withImmediateTransaction((db) => {
+    const book = db
+      .prepare("SELECT id, judul, status FROM books WHERE id = ?")
+      .get(bookId) as unknown as
+      | { id: number; judul: string; status: string }
+      | undefined
+
+    if (!book) {
+      throw new ServiceError(404, "NOT_FOUND", "Data buku tidak ditemukan.")
+    }
+
+    const activeLoan = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM loans WHERE book_id = ? AND status = 'DIPINJAM'"
+      )
+      .get(bookId) as unknown as { count: number }
+
+    if (book.status === "DIPINJAM" || activeLoan.count > 0) {
+      throw new ServiceError(
+        409,
+        "BOOK_CURRENTLY_BORROWED",
+        `Buku "${book.judul}" sedang dipinjam dan belum dapat dihapus.`
+      )
+    }
+
+    db.prepare("DELETE FROM books WHERE id = ?").run(bookId)
+    return book.judul
+  })
+
+  pushActivityEvent(
+    "CONTROL",
+    `Buku dihapus: ${deletedTitle}`,
+    "Koleksi buku dihapus dari direktori",
+    new Date().toISOString()
+  )
+}
+
+export function simulateLoanOverdue(loanId: number, days = 3): LoanRecord {
+  if (!Number.isInteger(loanId) || loanId <= 0) {
+    throw new ServiceError(400, "INVALID_ID", "ID peminjaman tidak valid.")
+  }
+
+  const clampedDays = Math.min(Math.max(Math.round(days), 1), 60)
+  const nowMs = Date.now()
+  const simulatedDueIso = new Date(
+    nowMs - clampedDays * MS_PER_DAY
+  ).toISOString()
+  const simulatedBorrowedIso = new Date(
+    nowMs - (clampedDays + LOAN_DURATION_DAYS) * MS_PER_DAY
+  ).toISOString()
+
+  const updated = withImmediateTransaction((db) => {
+    const existing = db
+      .prepare("SELECT * FROM loans WHERE id = ?")
+      .get(loanId) as unknown as { id: number; status: LoanStatus } | undefined
+
+    if (!existing) {
+      throw new ServiceError(
+        404,
+        "NOT_FOUND",
+        "Transaksi peminjaman tidak ditemukan."
+      )
+    }
+
+    if (existing.status !== "DIPINJAM") {
+      throw new ServiceError(
+        409,
+        "LOAN_NOT_ACTIVE",
+        "Hanya peminjaman aktif yang dapat disimulasikan terlambat."
+      )
+    }
+
+    db.prepare(
+      "UPDATE loans SET borrowed_at = ?, due_at = ? WHERE id = ?"
+    ).run(simulatedBorrowedIso, simulatedDueIso, loanId)
+
+    return db
+      .prepare(
+        `SELECT l.*,
+                m.nama AS member_nama,
+                m.nim AS member_nim,
+                m.uid_ktp,
+                b.judul AS book_judul,
+                b.kode_rak AS book_kode_rak,
+                b.uid_buku
+         FROM loans l
+         JOIN members m ON m.id = l.member_id
+         JOIN books b ON b.id = l.book_id
+         WHERE l.id = ?`
+      )
+      .get(loanId) as unknown as RawLoanRow
+  })
+
+  pushActivityEvent(
+    "CONTROL",
+    `Simulasi jatuh tempo lewat (${clampedDays} hari)`,
+    `"${updated.book_judul}" dipinjam oleh ${updated.member_nama} siap diuji pengembalian terlambat`,
+    new Date(nowMs).toISOString()
+  )
+
+  return mapLoanRow(updated, nowMs)
+}
+
+export function returnLoanById(loanId: number): LoanRecord {
+  if (!Number.isInteger(loanId) || loanId <= 0) {
+    throw new ServiceError(400, "INVALID_ID", "ID peminjaman tidak valid.")
+  }
+
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+
+  let overdueNotice: {
+    memberName: string
+    memberNim: string
+    bookTitle: string
+    rackCode: string
+    lateDays: number
+  } | null = null
+
+  const updated = withImmediateTransaction((db) => {
+    const existing = db
+      .prepare(
+        `SELECT l.*,
+                m.nama AS member_nama,
+                m.nim AS member_nim,
+                m.uid_ktp,
+                b.judul AS book_judul,
+                b.kode_rak AS book_kode_rak,
+                b.uid_buku
+         FROM loans l
+         JOIN members m ON m.id = l.member_id
+         JOIN books b ON b.id = l.book_id
+         WHERE l.id = ?`
+      )
+      .get(loanId) as unknown as RawLoanRow | undefined
+
+    if (!existing) {
+      throw new ServiceError(
+        404,
+        "NOT_FOUND",
+        "Transaksi peminjaman tidak ditemukan."
+      )
+    }
+
+    if (existing.status !== "DIPINJAM") {
+      throw new ServiceError(
+        409,
+        "LOAN_ALREADY_RETURNED",
+        "Buku pada transaksi ini sudah dikembalikan sebelumnya."
+      )
+    }
+
+    const lateDays = calculateLateDays(existing.due_at, nowMs)
+    const nextStatus: LoanStatus = lateDays > 0 ? "TERLAMBAT" : "DIKEMBALIKAN"
+
+    db.prepare(
+      "UPDATE loans SET returned_at = ?, status = ? WHERE id = ?"
+    ).run(nowIso, nextStatus, loanId)
+
+    db.prepare("UPDATE books SET status = 'TERSEDIA' WHERE id = ?").run(
+      existing.book_id
+    )
+
+    if (lateDays > 0) {
+      overdueNotice = {
+        memberName: existing.member_nama,
+        memberNim: existing.member_nim,
+        bookTitle: existing.book_judul,
+        rackCode: existing.book_kode_rak,
+        lateDays,
+      }
+      pushActivityEvent(
+        "LATE_RETURN",
+        `Pengembalian terlambat ${lateDays} hari (operator)`,
+        `${existing.member_nama} mengembalikan "${existing.book_judul}"`,
+        nowIso
+      )
+    } else {
+      pushActivityEvent(
+        "RETURN",
+        `Dikembalikan via panel operator: ${existing.book_judul}`,
+        `Peminjam ${existing.member_nama} (${existing.member_nim})`,
+        nowIso
+      )
+    }
+
+    return {
+      ...existing,
+      returned_at: nowIso,
+      status: nextStatus,
+    }
+  })
+
+  if (overdueNotice) {
+    void notifyOverdueReturn(overdueNotice)
+  }
+
+  return mapLoanRow(updated, nowMs)
+}
+
+function mapLoanRow(row: RawLoanRow, nowMs: number): LoanRecord {
+  const referenceMs = row.returned_at ? Date.parse(row.returned_at) : nowMs
+  const overdueDays = calculateLateDays(row.due_at, referenceMs)
+  const isOverdue = row.status === "TERLAMBAT" || (row.status === "DIPINJAM" && overdueDays > 0)
+
+  return {
+    id: row.id,
+    member_id: row.member_id,
+    book_id: row.book_id,
+    member_nama: row.member_nama,
+    member_nim: row.member_nim,
+    uid_ktp: row.uid_ktp,
+    book_judul: row.book_judul,
+    book_kode_rak: row.book_kode_rak,
+    uid_buku: row.uid_buku,
+    borrowed_at: row.borrowed_at,
+    due_at: row.due_at,
+    returned_at: row.returned_at,
+    status: row.status,
+    is_overdue: isOverdue,
+    overdue_days: overdueDays,
+  }
+}
+
+export function getDashboardSnapshot(): DashboardSnapshot {
+  const db = getDb()
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+
+  const rawDevice = refreshModeExpiry(nowMs)
+  const device = mapDeviceState(rawDevice, nowMs)
+
+  const telemetryRows = db
+    .prepare(
+      `SELECT id, temperature, humidity, is_alert, recorded_at
+       FROM telemetry
+       ORDER BY id DESC
+       LIMIT 30`
+    )
+    .all() as unknown as RawTelemetryRow[]
+
+  const telemetry: TelemetryPoint[] = telemetryRows
+    .reverse()
+    .map((row) => ({
+      id: row.id,
+      temperature: row.temperature,
+      humidity: row.humidity,
+      is_alert: Boolean(row.is_alert),
+      recorded_at: row.recorded_at,
+    }))
+
+  const rawLoans = db
+    .prepare(
+      `SELECT l.*,
+              m.nama AS member_nama,
+              m.nim AS member_nim,
+              m.uid_ktp,
+              b.judul AS book_judul,
+              b.kode_rak AS book_kode_rak,
+              b.uid_buku
+       FROM loans l
+       JOIN members m ON m.id = l.member_id
+       JOIN books b ON b.id = l.book_id
+       ORDER BY
+         CASE WHEN l.status = 'DIPINJAM' THEN 0 ELSE 1 END,
+         COALESCE(l.returned_at, l.borrowed_at) DESC,
+         l.id DESC
+       LIMIT 100`
+    )
+    .all() as unknown as RawLoanRow[]
+
+  const loans = rawLoans.map((row) => mapLoanRow(row, nowMs))
+  const members = listMembers()
+  const books = listBooks()
+
+  const latestTelemetry = telemetry.at(-1) ?? null
+  const activeLoansCount = loans.filter((l) => l.status === "DIPINJAM").length
+  const overdueLoansCount = loans.filter(
+    (l) => l.status === "DIPINJAM" && l.is_overdue
+  ).length
+  const availableBooksCount = books.filter(
+    (b) => b.status === "TERSEDIA"
+  ).length
+
+  // Merge persisted loan & alert records with live memory buffer
+  const liveEvents = getLiveActivityBuffer()
+  const persistedEvents: ActivityEvent[] = loans.slice(0, 12).map((loan) => {
+    if (loan.status === "TERLAMBAT") {
+      return {
+        id: `loan-late-${loan.id}`,
+        category: "LATE_RETURN",
+        title: `Terlambat ${loan.overdue_days} hari: ${loan.book_judul}`,
+        detail: `${loan.member_nama} (${loan.member_nim})`,
+        created_at: loan.returned_at ?? loan.borrowed_at,
+      }
+    }
+    if (loan.status === "DIKEMBALIKAN") {
+      return {
+        id: `loan-ret-${loan.id}`,
+        category: "RETURN",
+        title: `Dikembalikan: ${loan.book_judul}`,
+        detail: `${loan.member_nama} (${loan.member_nim})`,
+        created_at: loan.returned_at ?? loan.borrowed_at,
+      }
+    }
+    return {
+      id: `loan-bor-${loan.id}`,
+      category: "BORROW",
+      title: `Dipinjam: ${loan.book_judul}`,
+      detail: `${loan.member_nama} (${loan.member_nim}), rak ${loan.book_kode_rak}`,
+      created_at: loan.borrowed_at,
+    }
+  })
+
+  const mergedByKey = new Map<string, ActivityEvent>()
+  for (const ev of [...liveEvents, ...persistedEvents]) {
+    const dedupKey = `${ev.category}|${ev.title}|${ev.created_at.slice(0, 19)}`
+    if (!mergedByKey.has(dedupKey)) {
+      mergedByKey.set(dedupKey, ev)
+    }
+  }
+
+  const activities = Array.from(mergedByKey.values())
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    .slice(0, 14)
+
+  return {
+    generated_at: nowIso,
+    kpi: {
+      total_members: members.length,
+      total_books: books.length,
+      available_books: availableBooksCount,
+      active_loans: activeLoansCount,
+      overdue_loans: overdueLoansCount,
+      latest_temperature: latestTelemetry?.temperature ?? null,
+      latest_humidity: latestTelemetry?.humidity ?? null,
+      latest_recorded_at: latestTelemetry?.recorded_at ?? null,
+    },
+    device,
+    telemetry,
+    loans,
+    members,
+    books,
+    activities,
+  }
+}
