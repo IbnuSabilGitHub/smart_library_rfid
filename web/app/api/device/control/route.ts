@@ -4,7 +4,7 @@ import {
   updateDeviceControl,
   type DeviceControlInput,
 } from "@/lib/library-service"
-import type { DeviceMode } from "@/lib/types"
+import type { DeviceMode, RegistrationTarget } from "@/lib/types"
 
 export const dynamic = "force-dynamic"
 
@@ -22,6 +22,22 @@ export async function POST(request: Request) {
         )
       }
       input.mode = body.mode as DeviceMode
+    }
+
+    if (body.registration_target !== undefined) {
+      if (
+        body.registration_target !== null &&
+        body.registration_target !== "MEMBER" &&
+        body.registration_target !== "BOOK"
+      ) {
+        throw new ServiceError(
+          400,
+          "INVALID_REGISTRATION_TARGET",
+          "Target registrasi harus MEMBER, BOOK, atau null."
+        )
+      }
+      input.registration_target =
+        body.registration_target as RegistrationTarget | null
     }
 
     if (body.mute_alarm !== undefined) {
@@ -54,8 +70,34 @@ export async function POST(request: Request) {
       input.temp_threshold = Number(body.temp_threshold)
     }
 
+    if (body.loan_duration_days !== undefined) {
+      input.loan_duration_days = Number(body.loan_duration_days)
+    }
+
+    if (body.max_active_loans !== undefined) {
+      input.max_active_loans = Number(body.max_active_loans)
+    }
+
     if (body.clear_last_scan !== undefined) {
-      input.clear_last_scan = Boolean(body.clear_last_scan)
+      if (typeof body.clear_last_scan !== "boolean") {
+        throw new ServiceError(
+          400,
+          "INVALID_CLEAR_FLAG",
+          "Nilai clear_last_scan harus boolean."
+        )
+      }
+      input.clear_last_scan = body.clear_last_scan
+    }
+
+    if (body.clear_reg_capture !== undefined) {
+      if (typeof body.clear_reg_capture !== "boolean") {
+        throw new ServiceError(
+          400,
+          "INVALID_CLEAR_FLAG",
+          "Nilai clear_reg_capture harus boolean."
+        )
+      }
+      input.clear_reg_capture = body.clear_reg_capture
     }
 
     if (Object.keys(input).length === 0) {
