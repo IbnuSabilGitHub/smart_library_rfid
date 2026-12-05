@@ -1,4 +1,5 @@
 export type DeviceMode = "TRANSAKSI" | "REGISTRASI"
+export type RegistrationTarget = "MEMBER" | "BOOK"
 export type BookStatus = "TERSEDIA" | "DIPINJAM"
 export type LoanStatus = "DIPINJAM" | "DIKEMBALIKAN" | "TERLAMBAT"
 
@@ -17,6 +18,8 @@ export type ScanAction =
   | "RETURN_LATE"
   | "DENIED"
   | "SESSION_CANCELLED"
+
+export type RfidTagType = "EKTP" | "STICKER" | "UNKNOWN"
 
 export interface MemberRecord {
   id: number
@@ -66,15 +69,20 @@ export interface TelemetryPoint {
 
 export interface DeviceStateSnapshot {
   mode: DeviceMode
+  registration_target: RegistrationTarget | null
   mode_expires_at: string | null
   mode_remaining_seconds: number
   mute_alarm: boolean
   test_buzzer_pending: boolean
   humidity_threshold: number
   temp_threshold: number
+  loan_duration_days: number
+  max_active_loans: number
   env_alert_active: boolean
   last_alert_sent_at: string | null
   last_scanned_uid: string | null
+  last_scanned_tag_type: RfidTagType | null
+  last_scanned_sak: string | null
   last_scanned_at: string | null
   last_seen_at: string | null
   online: boolean
@@ -83,6 +91,11 @@ export interface DeviceStateSnapshot {
   last_oled_detail: string | null
   last_buzzer: BuzzerPattern | null
   last_led: LedPattern | null
+  reg_captured_uid: string | null
+  reg_captured_tag_type: RfidTagType | null
+  reg_captured_sak: string | null
+  reg_captured_target: RegistrationTarget | null
+  reg_captured_at: string | null
   telegram_configured: boolean
 }
 
@@ -129,6 +142,7 @@ export interface DashboardSnapshot {
 export interface ScanResponse {
   ok: boolean
   action: ScanAction
+  tag_type?: RfidTagType | null
   active_member_uid: string | null
   active_member_name: string | null
   oled_title: string
@@ -140,6 +154,7 @@ export interface ScanResponse {
 
 export interface DeviceSyncResponse {
   mode: DeviceMode
+  registration_target: RegistrationTarget | null
   mute_alarm: boolean
   test_buzzer: boolean
   humidity_threshold: number

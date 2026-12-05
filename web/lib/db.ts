@@ -9,9 +9,12 @@ const MAX_ACTIVITY_BUFFER = 30
 interface GlobalDbState {
   __smartLibraryDb?: DatabaseSync
   __smartLibraryDbPath?: string
+  __smartLibrarySchemaVersion?: number
   __smartLibraryActivities?: ActivityEvent[]
   __smartLibraryActivitySeq?: number
 }
+
+const CURRENT_SCHEMA_VERSION = 6
 
 const globalState = globalThis as typeof globalThis & GlobalDbState
 
@@ -51,8 +54,8 @@ function initializeSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS loans (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-      book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+      member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE RESTRICT,
+      book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE RESTRICT,
       borrowed_at TEXT NOT NULL,
       due_at TEXT NOT NULL,
       returned_at TEXT,
@@ -70,36 +73,94 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS device_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       mode TEXT NOT NULL DEFAULT 'TRANSAKSI' CHECK (mode IN ('TRANSAKSI', 'REGISTRASI')),
+      registration_target TEXT,
       mode_expires_at TEXT,
       mute_alarm INTEGER NOT NULL DEFAULT 0 CHECK (mute_alarm IN (0, 1)),
       test_buzzer_pending INTEGER NOT NULL DEFAULT 0 CHECK (test_buzzer_pending IN (0, 1)),
       humidity_threshold REAL NOT NULL DEFAULT 70.0,
       temp_threshold REAL NOT NULL DEFAULT 35.0,
+      loan_duration_days INTEGER NOT NULL DEFAULT 7,
+      max_active_loans INTEGER NOT NULL DEFAULT 2,
       env_alert_active INTEGER NOT NULL DEFAULT 0 CHECK (env_alert_active IN (0, 1)),
       last_alert_sent_at TEXT,
       last_scanned_uid TEXT,
+      last_scanned_tag_type TEXT,
+      last_scanned_sak TEXT,
       last_scanned_at TEXT,
       last_seen_at TEXT,
       last_scan_action TEXT,
       last_oled_title TEXT,
       last_oled_detail TEXT,
       last_buzzer TEXT,
-      last_led TEXT
+      last_led TEXT,
+      reg_captured_uid TEXT,
+      reg_captured_tag_type TEXT,
+      reg_captured_sak TEXT,
+      reg_captured_target TEXT,
+      reg_captured_at TEXT
     ) STRICT;
 
     CREATE INDEX IF NOT EXISTS idx_loans_member_status ON loans(member_id, status);
     CREATE INDEX IF NOT EXISTS idx_loans_book_status ON loans(book_id, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_loans_one_active_per_book ON loans(book_id) WHERE status = 'DIPINJAM';
     CREATE INDEX IF NOT EXISTS idx_loans_borrowed_at ON loans(borrowed_at DESC);
     CREATE INDEX IF NOT EXISTS idx_telemetry_recorded_at ON telemetry(recorded_at DESC);
 
     INSERT OR IGNORE INTO device_state (id) VALUES (1);
   `)
+
+  ensureDeviceStateColumns(db)
+}
+
+function ensureDeviceStateColumns(db: DatabaseSync): void {
+  const columns = db
+    .prepare("PRAGMA table_info(device_state)")
+    .all() as Array<{ name: string }>
+  const existing = new Set(columns.map((col) => col.name))
+
+  if (!existing.has("last_scanned_tag_type")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN last_scanned_tag_type TEXT")
+  }
+  if (!existing.has("last_scanned_sak")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN last_scanned_sak TEXT")
+  }
+  if (!existing.has("registration_target")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN registration_target TEXT")
+  }
+  if (!existing.has("reg_captured_uid")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN reg_captured_uid TEXT")
+  }
+  if (!existing.has("reg_captured_tag_type")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN reg_captured_tag_type TEXT")
+  }
+  if (!existing.has("reg_captured_sak")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN reg_captured_sak TEXT")
+  }
+  if (!existing.has("reg_captured_target")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN reg_captured_target TEXT")
+  }
+  if (!existing.has("reg_captured_at")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN reg_captured_at TEXT")
+  }
+  if (!existing.has("loan_duration_days")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN loan_duration_days INTEGER NOT NULL DEFAULT 7")
+  }
+  if (!existing.has("max_active_loans")) {
+    db.exec("ALTER TABLE device_state ADD COLUMN max_active_loans INTEGER NOT NULL DEFAULT 2")
+  }
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_loans_one_active_per_book ON loans(book_id) WHERE status = 'DIPINJAM'"
+  )
 }
 
 export function getDb(): DatabaseSync {
   const dbPath = resolveDatabasePath()
 
   if (globalState.__smartLibraryDb && globalState.__smartLibraryDbPath === dbPath) {
+    if (globalState.__smartLibrarySchemaVersion !== CURRENT_SCHEMA_VERSION) {
+      ensureDeviceStateColumns(globalState.__smartLibraryDb)
+      globalState.__smartLibrarySchemaVersion = CURRENT_SCHEMA_VERSION
+    }
     return globalState.__smartLibraryDb
   }
 
@@ -117,6 +178,7 @@ export function getDb(): DatabaseSync {
 
   globalState.__smartLibraryDb = db
   globalState.__smartLibraryDbPath = dbPath
+  globalState.__smartLibrarySchemaVersion = CURRENT_SCHEMA_VERSION
   return db
 }
 

@@ -163,7 +163,7 @@ async function handleTelegramCommand(
   rawText: string
 ): Promise<void> {
   const allowedChatId = getDefaultChatId()
-  if (allowedChatId && chatId !== allowedChatId) {
+  if (!allowedChatId || chatId !== allowedChatId) {
     await sendTelegramMessage(
       "Akses ditolak. Chat ID ini belum terdaftar sebagai petugas Perpustakaan UMKT.",
       chatId
@@ -316,12 +316,11 @@ export function startTelegramPolling(): void {
     return
   }
 
-  const token = getBotToken()
-  if (!token) {
+  if (!isTelegramConfigured()) {
     if (!globalTelegram.__smartLibraryTelegramWarnedMissing) {
       globalTelegram.__smartLibraryTelegramWarnedMissing = true
       console.info(
-        "[Telegram] TELEGRAM_BOT_TOKEN belum diisi; Long Polling nonaktif."
+        "[Telegram] TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum diisi; Long Polling nonaktif."
       )
     }
     return

@@ -24,17 +24,20 @@ import type {
   LoanRecord,
   LoanStatus,
   MemberRecord,
+  RegistrationTarget,
+  RfidTagType,
   ScanAction,
   ScanResponse,
   TelemetryPoint,
 } from "@/lib/types"
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000
-const LOAN_DURATION_DAYS = 7
-const MAX_ACTIVE_LOANS = 2
+const DEFAULT_LOAN_DURATION_DAYS = 7
+const DEFAULT_MAX_ACTIVE_LOANS = 2
 const REGISTRATION_TIMEOUT_SECONDS = 60
 const ONLINE_WINDOW_MS = 15_000
 const TELEGRAM_ALERT_COOLDOWN_MS = 5 * 60 * 1000
+const REG_CAPTURE_TTL_MS = 5 * 60 * 1000
 
 export class ServiceError extends Error {
   readonly status: number
@@ -94,14 +97,19 @@ interface RawTelemetryRow {
 interface RawDeviceStateRow {
   id: number
   mode: DeviceMode
+  registration_target: RegistrationTarget | null
   mode_expires_at: string | null
   mute_alarm: number
   test_buzzer_pending: number
   humidity_threshold: number
   temp_threshold: number
+  loan_duration_days: number
+  max_active_loans: number
   env_alert_active: number
   last_alert_sent_at: string | null
   last_scanned_uid: string | null
+  last_scanned_tag_type: RfidTagType | null
+  last_scanned_sak: string | null
   last_scanned_at: string | null
   last_seen_at: string | null
   last_scan_action: ScanAction | null
@@ -109,17 +117,21 @@ interface RawDeviceStateRow {
   last_oled_detail: string | null
   last_buzzer: BuzzerPattern | null
   last_led: LedPattern | null
+  reg_captured_uid: string | null
+  reg_captured_tag_type: RfidTagType | null
+  reg_captured_sak: string | null
+  reg_captured_target: RegistrationTarget | null
+  reg_captured_at: string | null
 }
 
 function getExpectedApiKey(): string {
-  const key = process.env.DEVICE_API_KEY?.trim()
-  return key && key.length > 0 ? key : "umkt-smart-library-dev-key"
+  return process.env.DEVICE_API_KEY?.trim() ?? ""
 }
 
 export function verifyDeviceApiKey(request: Request): boolean {
   const provided = request.headers.get("x-api-key")?.trim() ?? ""
   const expected = getExpectedApiKey()
-  if (!provided) {
+  if (!provided || !expected) {
     return false
   }
 
@@ -134,11 +146,11 @@ export function verifyDeviceApiKey(request: Request): boolean {
 
 export function normalizeUid(raw: string): string {
   const cleaned = raw.trim().replace(/[\s:-]+/g, "").toUpperCase()
-  if (!/^[0-9A-F]{4,20}$/.test(cleaned)) {
+  if (!/^(?:[0-9A-F]{2}){2,10}$/.test(cleaned)) {
     throw new ServiceError(
       400,
       "INVALID_UID",
-      "UID RFID harus berupa 4–20 karakter heksadesimal (0-9, A-F)."
+      "UID RFID harus berupa 4–20 karakter heksadesimal berjumlah genap (2–10 byte)."
     )
   }
   return cleaned
@@ -184,11 +196,12 @@ function refreshModeExpiry(nowMs = Date.now()): RawDeviceStateRow {
     const expiresMs = Date.parse(state.mode_expires_at)
     if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
       db.prepare(
-        "UPDATE device_state SET mode = 'TRANSAKSI', mode_expires_at = NULL WHERE id = 1"
+        "UPDATE device_state SET mode = 'TRANSAKSI', mode_expires_at = NULL, registration_target = NULL WHERE id = 1"
       ).run()
       return {
         ...state,
         mode: "TRANSAKSI",
+        registration_target: null,
         mode_expires_at: null,
       }
     }
@@ -215,15 +228,20 @@ function mapDeviceState(
 
   return {
     mode: row.mode,
+    registration_target: row.registration_target ?? null,
     mode_expires_at: row.mode_expires_at,
     mode_remaining_seconds: modeRemainingSeconds,
     mute_alarm: Boolean(row.mute_alarm),
     test_buzzer_pending: Boolean(row.test_buzzer_pending),
     humidity_threshold: row.humidity_threshold,
     temp_threshold: row.temp_threshold,
-    env_alert_active: Boolean(row.env_alert_active),
+    loan_duration_days: row.loan_duration_days ?? DEFAULT_LOAN_DURATION_DAYS,
+    max_active_loans: row.max_active_loans ?? DEFAULT_MAX_ACTIVE_LOANS,
+    env_alert_active: online ? Boolean(row.env_alert_active) : false,
     last_alert_sent_at: row.last_alert_sent_at,
     last_scanned_uid: row.last_scanned_uid,
+    last_scanned_tag_type: row.last_scanned_tag_type,
+    last_scanned_sak: row.last_scanned_sak,
     last_scanned_at: row.last_scanned_at,
     last_seen_at: row.last_seen_at,
     online,
@@ -232,6 +250,11 @@ function mapDeviceState(
     last_oled_detail: row.last_oled_detail,
     last_buzzer: row.last_buzzer,
     last_led: row.last_led,
+    reg_captured_uid: row.reg_captured_uid ?? null,
+    reg_captured_tag_type: row.reg_captured_tag_type ?? null,
+    reg_captured_sak: row.reg_captured_sak ?? null,
+    reg_captured_target: row.reg_captured_target ?? null,
+    reg_captured_at: row.reg_captured_at ?? null,
     telegram_configured: isTelegramConfigured(),
   }
 }
@@ -301,6 +324,10 @@ export function processTelemetry(
 
     if (isDanger) {
       nextAlertActive = 1
+      if (state.env_alert_active === 0) {
+        // Alarm bahaya baru tidak boleh otomatis dibisukan oleh mute lama saat kondisi normal
+        nextMuteAlarm = 0
+      }
     } else if (state.env_alert_active === 1 && isBelowHysteresis) {
       nextAlertActive = 0
       nextMuteAlarm = 0
@@ -425,14 +452,37 @@ export function processTelemetry(
   }
 }
 
+function normalizeTagType(raw?: string | null): RfidTagType | null {
+  const normalized = raw?.trim().toUpperCase()
+  if (normalized === "EKTP" || normalized === "STICKER" || normalized === "UNKNOWN") {
+    return normalized
+  }
+  return null
+}
+
+function normalizeSak(raw?: string | null): string | null {
+  const normalized = raw?.trim()
+  if (!normalized) {
+    return null
+  }
+  return normalized.slice(0, 16)
+}
+
 export function processRfidScan(
   rawUid: string,
-  rawActiveMemberUid?: string | null
+  rawActiveMemberUid?: string | null,
+  metadata?: {
+    tagType?: string | null
+    sak?: string | null
+    uidLen?: number | null
+  }
 ): ScanResponse {
   const uid = normalizeUid(rawUid)
   const activeMemberUid = rawActiveMemberUid?.trim()
     ? normalizeUid(rawActiveMemberUid)
     : null
+  const tagType = normalizeTagType(metadata?.tagType)
+  const sak = normalizeSak(metadata?.sak)
 
   const nowMs = Date.now()
   const nowIso = new Date(nowMs).toISOString()
@@ -447,11 +497,21 @@ export function processRfidScan(
 
   const result = withImmediateTransaction((db): ScanResponse => {
     const state = refreshModeExpiry(nowMs)
+    const maxActiveLoans = Math.max(
+      1,
+      state.max_active_loans ?? DEFAULT_MAX_ACTIVE_LOANS
+    )
+    const loanDurationDays = Math.max(
+      1,
+      state.loan_duration_days ?? DEFAULT_LOAN_DURATION_DAYS
+    )
 
     const persistFeedback = (response: ScanResponse): ScanResponse => {
       db.prepare(
         `UPDATE device_state
          SET last_scanned_uid = ?,
+             last_scanned_tag_type = ?,
+             last_scanned_sak = ?,
              last_scanned_at = ?,
              last_seen_at = ?,
              last_scan_action = ?,
@@ -462,6 +522,8 @@ export function processRfidScan(
          WHERE id = 1`
       ).run(
         uid,
+        tagType,
+        sak,
         nowIso,
         nowIso,
         response.action,
@@ -470,14 +532,165 @@ export function processRfidScan(
         response.buzzer,
         response.led
       )
-      return response
+      return {
+        ...response,
+        tag_type: tagType,
+      }
     }
 
     if (state.mode === "REGISTRASI") {
+      // 1. Validasi fisik tag terlebih dahulu (sebelum cek duplikat database)
+      const uidByteLen = uid.length / 2
+      const invalidStdTagLen =
+        (tagType === "EKTP" || tagType === "STICKER") &&
+        (uidByteLen !== 7 ||
+          (metadata?.uidLen !== undefined &&
+            metadata?.uidLen !== null &&
+            metadata.uidLen !== 7))
+
+      if (tagType === "UNKNOWN" || invalidStdTagLen) {
+        pushActivityEvent(
+          "DENIED",
+          "Tag non-standar ditolak",
+          `UID ${uid} (SAK ${sak ?? "-"}, ${metadata?.uidLen ?? uidByteLen} byte) bukan e-KTP atau stiker buku 7-byte`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Tag Non-Standar",
+          oled_detail: truncateOled(sak ? `SAK ${sak}` : uid),
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message: `Tag ${uid} (SAK ${sak ?? "-"}) bukan e-KTP 7-byte (SAK 0x20) maupun stiker buku 7-byte (SAK 0x00).`,
+        })
+      }
+
+      // 2. Pastikan jenis fisik tag sesuai target registrasi aktif (Anggota vs Buku)
+      if (state.registration_target === "MEMBER" && tagType === "STICKER") {
+        pushActivityEvent(
+          "DENIED",
+          "Salah jenis tag (Registrasi e-KTP)",
+          `UID ${uid} adalah Stiker Buku (SAK ${sak ?? "-"}), bukan e-KTP`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Bukan e-KTP!",
+          oled_detail: "Ini Stiker Buku",
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message:
+            "Mode registrasi khusus e-KTP anggota, tetapi tag yang ditempel adalah Stiker Buku.",
+        })
+      }
+
+      if (state.registration_target === "BOOK" && tagType === "EKTP") {
+        pushActivityEvent(
+          "DENIED",
+          "Salah jenis tag (Registrasi Buku)",
+          `UID ${uid} adalah kartu e-KTP (SAK ${sak ?? "-"}), bukan Stiker Buku`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Bukan Stiker!",
+          oled_detail: "Ini Kartu e-KTP",
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message:
+            "Mode registrasi khusus Stiker Buku, tetapi kartu yang ditempel adalah e-KTP.",
+        })
+      }
+
+      // 3. Selalu cek duplikat lintas tabel (members & books) agar tabrakan UID langsung ditolak di alat
+      const existingMember = db
+        .prepare("SELECT nama, nim FROM members WHERE uid_ktp = ?")
+        .get(uid) as unknown as { nama: string; nim: string } | undefined
+
+      if (existingMember) {
+        pushActivityEvent(
+          "DENIED",
+          "UID sudah terdaftar (Anggota)",
+          `UID ${uid} sudah dimiliki ${existingMember.nama} (${existingMember.nim})`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Sudah Terdaftar",
+          oled_detail: truncateOled(`KTP: ${existingMember.nama}`),
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message: `UID ${uid} sudah terdaftar sebagai e-KTP milik ${existingMember.nama} (${existingMember.nim}).`,
+        })
+      }
+
+      const existingBook = db
+        .prepare("SELECT judul, kode_rak FROM books WHERE uid_buku = ?")
+        .get(uid) as unknown as { judul: string; kode_rak: string } | undefined
+
+      if (existingBook) {
+        pushActivityEvent(
+          "DENIED",
+          "UID sudah terdaftar (Buku)",
+          `UID ${uid} sudah dipakai buku "${existingBook.judul}" (Rak ${existingBook.kode_rak})`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: "Sudah Terdaftar",
+          oled_detail: truncateOled(`Buku: ${existingBook.judul}`),
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message: `UID ${uid} sudah terdaftar untuk buku "${existingBook.judul}" (Rak ${existingBook.kode_rak}).`,
+        })
+      }
+
+      const tagLabel =
+        tagType === "EKTP"
+          ? "e-KTP"
+          : tagType === "STICKER"
+            ? "Stiker Buku"
+            : "Tag RFID"
+      const oledTitle =
+        tagType === "EKTP"
+          ? "UID e-KTP Siap"
+          : tagType === "STICKER"
+            ? "UID Stiker Siap"
+            : "UID Terkirim"
+
+      const capturedTarget: RegistrationTarget | null =
+        state.registration_target ??
+        (tagType === "EKTP" ? "MEMBER" : tagType === "STICKER" ? "BOOK" : null)
+
+      db.prepare(
+        `UPDATE device_state
+         SET reg_captured_uid = ?,
+             reg_captured_tag_type = ?,
+             reg_captured_sak = ?,
+             reg_captured_target = ?,
+             reg_captured_at = ?
+         WHERE id = 1`
+      ).run(uid, tagType, sak, capturedTarget, nowIso)
+
       pushActivityEvent(
         "REGISTER",
         "UID tertangkap di mode registrasi",
-        `UID ${uid} siap dimasukkan ke formulir anggota atau buku`,
+        `UID ${uid} (${tagLabel}${sak ? `, SAK ${sak}` : ""}) siap didaftarkan`,
         nowIso
       )
       return persistFeedback({
@@ -485,11 +698,11 @@ export function processRfidScan(
         action: "REGISTERED_UID",
         active_member_uid: null,
         active_member_name: null,
-        oled_title: "UID Terkirim",
+        oled_title: oledTitle,
         oled_detail: truncateOled(uid),
         buzzer: "SHORT_1",
         led: "GREEN_BLINK",
-        message: "UID berhasil dikirim ke formulir registrasi web.",
+        message: `UID ${tagLabel} berhasil dikirim ke formulir registrasi web.`,
       })
     }
 
@@ -523,17 +736,17 @@ export function processRfidScan(
         })
       }
 
-      const activeCountRow = db
+      const overdueCountRow = db
         .prepare(
-          "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+          "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM' AND due_at < ?"
         )
-        .get(member.id) as unknown as { count: number }
+        .get(member.id, nowIso) as unknown as { count: number }
 
-      if (activeCountRow.count >= MAX_ACTIVE_LOANS) {
+      if (overdueCountRow.count > 0) {
         pushActivityEvent(
           "DENIED",
-          "Peminjaman ditolak (kuota penuh)",
-          `${member.nama} (${member.nim}) sudah meminjam ${activeCountRow.count}/${MAX_ACTIVE_LOANS} buku aktif`,
+          "Peminjaman ditolak (ada pinjaman terlambat)",
+          `${member.nama} (${member.nim}) masih memiliki ${overdueCountRow.count} buku melewati jatuh tempo`,
           nowIso
         )
         return persistFeedback({
@@ -541,11 +754,37 @@ export function processRfidScan(
           action: "DENIED",
           active_member_uid: null,
           active_member_name: null,
-          oled_title: "Kuota Penuh (2/2)",
+          oled_title: "Ada Buku Telat",
           oled_detail: truncateOled(member.nama),
           buzzer: "FAST_3",
           led: "RED_SOLID",
-          message: `${member.nama} sudah mencapai kuota maksimal ${MAX_ACTIVE_LOANS} buku aktif.`,
+          message: `${member.nama} masih memiliki ${overdueCountRow.count} buku terlambat yang belum dikembalikan.`,
+        })
+      }
+
+      const activeCountRow = db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+        )
+        .get(member.id) as unknown as { count: number }
+
+      if (activeCountRow.count >= maxActiveLoans) {
+        pushActivityEvent(
+          "DENIED",
+          "Peminjaman ditolak (kuota penuh)",
+          `${member.nama} (${member.nim}) sudah meminjam ${activeCountRow.count}/${maxActiveLoans} buku aktif`,
+          nowIso
+        )
+        return persistFeedback({
+          ok: false,
+          action: "DENIED",
+          active_member_uid: null,
+          active_member_name: null,
+          oled_title: `Kuota (${activeCountRow.count}/${maxActiveLoans})`,
+          oled_detail: truncateOled(member.nama),
+          buzzer: "FAST_3",
+          led: "RED_SOLID",
+          message: `${member.nama} sudah mencapai kuota maksimal ${maxActiveLoans} buku aktif (${activeCountRow.count}/${maxActiveLoans}).`,
         })
       }
 
@@ -558,7 +797,7 @@ export function processRfidScan(
         oled_detail: "Tap Buku (15 dtk)",
         buzzer: "SHORT_1",
         led: "GREEN_BLINK",
-        message: `e-KTP ${member.nama} valid (${activeCountRow.count}/${MAX_ACTIVE_LOANS} buku aktif). Menunggu tag buku.`,
+        message: `e-KTP ${member.nama} valid (${activeCountRow.count}/${maxActiveLoans} buku aktif). Menunggu tag buku.`,
       })
     }
 
@@ -585,17 +824,17 @@ export function processRfidScan(
           })
         }
 
-        const activeCountRow = db
+        const overdueCountRow = db
           .prepare(
-            "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+            "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM' AND due_at < ?"
           )
-          .get(activeMember.id) as unknown as { count: number }
+          .get(activeMember.id, nowIso) as unknown as { count: number }
 
-        if (activeCountRow.count >= MAX_ACTIVE_LOANS) {
+        if (overdueCountRow.count > 0) {
           pushActivityEvent(
             "DENIED",
-            "Peminjaman ditolak (kuota penuh)",
-            `${activeMember.nama} sudah mencapai batas ${MAX_ACTIVE_LOANS} buku aktif`,
+            "Peminjaman ditolak (ada pinjaman terlambat)",
+            `${activeMember.nama} masih memiliki ${overdueCountRow.count} buku melewati jatuh tempo`,
             nowIso
           )
           return persistFeedback({
@@ -603,16 +842,42 @@ export function processRfidScan(
             action: "DENIED",
             active_member_uid: null,
             active_member_name: null,
-            oled_title: "Kuota Penuh (2/2)",
+            oled_title: "Ada Buku Telat",
             oled_detail: truncateOled(activeMember.nama),
             buzzer: "FAST_3",
             led: "RED_SOLID",
-            message: `Kuota peminjaman ${activeMember.nama} sudah penuh (${MAX_ACTIVE_LOANS}/${MAX_ACTIVE_LOANS}).`,
+            message: `${activeMember.nama} masih memiliki ${overdueCountRow.count} buku terlambat yang belum dikembalikan.`,
+          })
+        }
+
+        const activeCountRow = db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM loans WHERE member_id = ? AND status = 'DIPINJAM'"
+          )
+          .get(activeMember.id) as unknown as { count: number }
+
+        if (activeCountRow.count >= maxActiveLoans) {
+          pushActivityEvent(
+            "DENIED",
+            "Peminjaman ditolak (kuota penuh)",
+            `${activeMember.nama} sudah meminjam ${activeCountRow.count}/${maxActiveLoans} buku aktif`,
+            nowIso
+          )
+          return persistFeedback({
+            ok: false,
+            action: "DENIED",
+            active_member_uid: null,
+            active_member_name: null,
+            oled_title: `Kuota (${activeCountRow.count}/${maxActiveLoans})`,
+            oled_detail: truncateOled(activeMember.nama),
+            buzzer: "FAST_3",
+            led: "RED_SOLID",
+            message: `Kuota peminjaman ${activeMember.nama} sudah penuh (${activeCountRow.count}/${maxActiveLoans}).`,
           })
         }
 
         const dueIso = new Date(
-          nowMs + LOAN_DURATION_DAYS * MS_PER_DAY
+          nowMs + loanDurationDays * MS_PER_DAY
         ).toISOString()
 
         db.prepare(
@@ -627,7 +892,7 @@ export function processRfidScan(
         pushActivityEvent(
           "BORROW",
           `Dipinjam: ${book.judul}`,
-          `${activeMember.nama} (${activeMember.nim}), jatuh tempo 7 hari`,
+          `${activeMember.nama} (${activeMember.nim}), jatuh tempo ${loanDurationDays} hari`,
           nowIso
         )
 
@@ -805,6 +1070,7 @@ export function syncDevice(): DeviceSyncResponse {
 
     return {
       mode: state.mode,
+      registration_target: state.registration_target ?? null,
       mute_alarm: Boolean(state.mute_alarm),
       test_buzzer: shouldTestBuzzer,
       humidity_threshold: state.humidity_threshold,
@@ -816,11 +1082,15 @@ export function syncDevice(): DeviceSyncResponse {
 
 export interface DeviceControlInput {
   mode?: DeviceMode
+  registration_target?: RegistrationTarget | null
   mute_alarm?: boolean
   test_buzzer?: boolean
   humidity_threshold?: number
   temp_threshold?: number
+  loan_duration_days?: number
+  max_active_loans?: number
   clear_last_scan?: boolean
+  clear_reg_capture?: boolean
 }
 
 export function updateDeviceControl(
@@ -843,16 +1113,29 @@ export function updateDeviceControl(
     )
   }
 
+  if (
+    input.registration_target !== undefined &&
+    input.registration_target !== null &&
+    input.registration_target !== "MEMBER" &&
+    input.registration_target !== "BOOK"
+  ) {
+    throw new ServiceError(
+      400,
+      "INVALID_REGISTRATION_TARGET",
+      "Target registrasi harus MEMBER, BOOK, atau null."
+    )
+  }
+
   if (input.humidity_threshold !== undefined) {
     if (
       !Number.isFinite(input.humidity_threshold) ||
       input.humidity_threshold < 30 ||
-      input.humidity_threshold > 95
+      input.humidity_threshold > 80
     ) {
       throw new ServiceError(
         400,
         "INVALID_THRESHOLD",
-        "Ambang batas kelembapan harus antara 30% dan 95% RH."
+        "Ambang batas kelembapan harus antara 30% dan 80% RH (rentang sensor DHT11)."
       )
     }
   }
@@ -871,16 +1154,59 @@ export function updateDeviceControl(
     }
   }
 
+  if (input.loan_duration_days !== undefined) {
+    if (
+      !Number.isInteger(input.loan_duration_days) ||
+      input.loan_duration_days < 1 ||
+      input.loan_duration_days > 30
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_LOAN_DURATION",
+        "Durasi pinjam bawaan harus bilangan bulat antara 1 dan 30 hari."
+      )
+    }
+  }
+
+  if (input.max_active_loans !== undefined) {
+    if (
+      !Number.isInteger(input.max_active_loans) ||
+      input.max_active_loans < 1 ||
+      input.max_active_loans > 10
+    ) {
+      throw new ServiceError(
+        400,
+        "INVALID_MAX_LOANS",
+        "Kuota maksimal pinjaman aktif harus bilangan bulat antara 1 dan 10 buku."
+      )
+    }
+  }
+
   const nextStateRow = withImmediateTransaction((db) => {
     const current = refreshModeExpiry(nowMs)
 
     const nextMode = input.mode ?? current.mode
+    let nextRegTarget: RegistrationTarget | null = current.registration_target ?? null
+    if (nextMode === "TRANSAKSI") {
+      nextRegTarget = null
+    } else if (input.registration_target !== undefined) {
+      nextRegTarget = input.registration_target
+    } else if (input.mode === "REGISTRASI") {
+      nextRegTarget = null
+    }
+
     let nextModeExpires = current.mode_expires_at
-    if (input.mode === "REGISTRASI") {
+    if (nextMode === "REGISTRASI" && (input.mode === "REGISTRASI" || input.registration_target !== undefined)) {
       nextModeExpires = new Date(
         nowMs + REGISTRATION_TIMEOUT_SECONDS * 1000
       ).toISOString()
-      changes.push("Mode Registrasi aktif (60 dtk)")
+      const modeLabel =
+        nextRegTarget === "MEMBER"
+          ? "Mode Registrasi e-KTP"
+          : nextRegTarget === "BOOK"
+            ? "Mode Registrasi Buku"
+            : "Mode Registrasi"
+      changes.push(`${modeLabel} aktif (60 dtk)`)
     } else if (input.mode === "TRANSAKSI") {
       nextModeExpires = null
       changes.push("Mode Transaksi aktif")
@@ -921,29 +1247,87 @@ export function updateDeviceControl(
       )
     }
 
+    const nextLoanDays =
+      input.loan_duration_days !== undefined
+        ? input.loan_duration_days
+        : (current.loan_duration_days ?? DEFAULT_LOAN_DURATION_DAYS)
+    const nextMaxLoans =
+      input.max_active_loans !== undefined
+        ? input.max_active_loans
+        : (current.max_active_loans ?? DEFAULT_MAX_ACTIVE_LOANS)
+
+    if (input.loan_duration_days !== undefined) {
+      changes.push(`Durasi pinjam ${nextLoanDays} hari`)
+    }
+    if (input.max_active_loans !== undefined) {
+      changes.push(`Kuota maks. ${nextMaxLoans} buku`)
+    }
+
     const nextScannedUid = input.clear_last_scan ? null : current.last_scanned_uid
     const nextScannedAt = input.clear_last_scan ? null : current.last_scanned_at
+
+    const shouldResetRegCapture = Boolean(
+      input.clear_reg_capture ||
+        input.mode === "TRANSAKSI" ||
+        input.mode === "REGISTRASI" ||
+        input.registration_target !== undefined
+    )
+    const nextRegCapturedUid = shouldResetRegCapture
+      ? null
+      : current.reg_captured_uid
+    const nextRegCapturedTagType = shouldResetRegCapture
+      ? null
+      : current.reg_captured_tag_type
+    const nextRegCapturedSak = shouldResetRegCapture
+      ? null
+      : current.reg_captured_sak
+    const nextRegCapturedTarget = shouldResetRegCapture
+      ? null
+      : current.reg_captured_target
+    const nextRegCapturedAt = shouldResetRegCapture
+      ? null
+      : current.reg_captured_at
+
+    if (input.clear_reg_capture) {
+      changes.push("Tangkapan UID registrasi direset")
+    }
 
     db.prepare(
       `UPDATE device_state
        SET mode = ?,
+           registration_target = ?,
            mode_expires_at = ?,
            mute_alarm = ?,
            test_buzzer_pending = ?,
            humidity_threshold = ?,
            temp_threshold = ?,
+           loan_duration_days = ?,
+           max_active_loans = ?,
            last_scanned_uid = ?,
-           last_scanned_at = ?
+           last_scanned_at = ?,
+           reg_captured_uid = ?,
+           reg_captured_tag_type = ?,
+           reg_captured_sak = ?,
+           reg_captured_target = ?,
+           reg_captured_at = ?
        WHERE id = 1`
     ).run(
       nextMode,
+      nextRegTarget,
       nextModeExpires,
       nextMute,
       nextTestBuzzer,
       nextHumThreshold,
       nextTempThreshold,
+      nextLoanDays,
+      nextMaxLoans,
       nextScannedUid,
-      nextScannedAt
+      nextScannedAt,
+      nextRegCapturedUid,
+      nextRegCapturedTagType,
+      nextRegCapturedSak,
+      nextRegCapturedTarget,
+      nextRegCapturedAt
     )
 
     return getDeviceStateRow()
@@ -1012,6 +1396,57 @@ export function createMember(input: {
   const nowIso = new Date().toISOString()
 
   const created = withImmediateTransaction((db): MemberRecord => {
+    // Wajib Scan Ketat: UID anggota hanya sah jika baru dipindai dari RFID-RC522 pada Mode Registrasi e-KTP
+    const deviceState = db
+      .prepare(
+        `SELECT reg_captured_uid, reg_captured_tag_type, reg_captured_sak, reg_captured_target, reg_captured_at
+         FROM device_state WHERE id = 1`
+      )
+      .get() as unknown as
+      | {
+          reg_captured_uid: string | null
+          reg_captured_tag_type: RfidTagType | null
+          reg_captured_sak: string | null
+          reg_captured_target: RegistrationTarget | null
+          reg_captured_at: string | null
+        }
+      | undefined
+
+    if (!deviceState || deviceState.reg_captured_uid !== uid) {
+      throw new ServiceError(
+        422,
+        "SCAN_REQUIRED",
+        "Wajib memindai kartu e-KTP melalui RFID-RC522 pada Mode Registrasi e-KTP terlebih dahulu (input manual tidak diizinkan)."
+      )
+    }
+
+    if (deviceState.reg_captured_target !== "MEMBER") {
+      throw new ServiceError(
+        422,
+        "TAG_TYPE_MISMATCH",
+        "UID ini tidak ditangkap pada Mode Registrasi e-KTP. Aktifkan Mode Registrasi e-KTP lalu pindai ulang."
+      )
+    }
+
+    if (deviceState.reg_captured_tag_type !== "EKTP") {
+      throw new ServiceError(
+        422,
+        "TAG_TYPE_MISMATCH",
+        `UID ${uid} bukan e-KTP 7-byte terverifikasi (SAK ${deviceState.reg_captured_sak ?? "-"}).`
+      )
+    }
+
+    const regCapturedMs = deviceState.reg_captured_at
+      ? Date.parse(deviceState.reg_captured_at)
+      : NaN
+    if (!Number.isFinite(regCapturedMs) || Date.now() - regCapturedMs > REG_CAPTURE_TTL_MS) {
+      throw new ServiceError(
+        422,
+        "SCAN_EXPIRED",
+        "Sesi tangkapan UID e-KTP sudah kedaluwarsa (> 5 menit). Silakan pindai ulang kartu e-KTP."
+      )
+    }
+
     const bookCollision = db
       .prepare("SELECT judul FROM books WHERE uid_buku = ?")
       .get(uid) as unknown as { judul: string } | undefined
@@ -1052,6 +1487,20 @@ export function createMember(input: {
          VALUES (?, ?, ?, ?)`
       )
       .run(uid, nama, nim, nowIso)
+
+    // Lapis 3: Kembalikan alat otomatis ke mode TRANSAKSI dan bersihkan capture registrasi
+    db.prepare(
+      `UPDATE device_state
+       SET mode = 'TRANSAKSI',
+           mode_expires_at = NULL,
+           registration_target = NULL,
+           reg_captured_uid = NULL,
+           reg_captured_tag_type = NULL,
+           reg_captured_sak = NULL,
+           reg_captured_target = NULL,
+           reg_captured_at = NULL
+       WHERE id = 1`
+    ).run()
 
     return {
       id: Number(res.lastInsertRowid),
@@ -1098,6 +1547,18 @@ export function deleteMember(memberId: number): void {
         409,
         "MEMBER_HAS_ACTIVE_LOANS",
         `${member.nama} masih memiliki ${activeLoan.count} pinjaman buku aktif.`
+      )
+    }
+
+    const loanHistory = db
+      .prepare("SELECT COUNT(*) AS count FROM loans WHERE member_id = ?")
+      .get(memberId) as unknown as { count: number }
+
+    if (loanHistory.count > 0) {
+      throw new ServiceError(
+        409,
+        "MEMBER_HAS_LOAN_HISTORY",
+        `${member.nama} memiliki ${loanHistory.count} riwayat sirkulasi sehingga tidak dapat dihapus demi integritas log.`
       )
     }
 
@@ -1167,6 +1628,57 @@ export function createBook(input: {
   const nowIso = new Date().toISOString()
 
   const created = withImmediateTransaction((db): BookRecord => {
+    // Wajib Scan Ketat: UID buku hanya sah jika baru dipindai dari RFID-RC522 pada Mode Registrasi Buku
+    const deviceState = db
+      .prepare(
+        `SELECT reg_captured_uid, reg_captured_tag_type, reg_captured_sak, reg_captured_target, reg_captured_at
+         FROM device_state WHERE id = 1`
+      )
+      .get() as unknown as
+      | {
+          reg_captured_uid: string | null
+          reg_captured_tag_type: RfidTagType | null
+          reg_captured_sak: string | null
+          reg_captured_target: RegistrationTarget | null
+          reg_captured_at: string | null
+        }
+      | undefined
+
+    if (!deviceState || deviceState.reg_captured_uid !== uid) {
+      throw new ServiceError(
+        422,
+        "SCAN_REQUIRED",
+        "Wajib memindai stiker RFID buku melalui RFID-RC522 pada Mode Registrasi Buku terlebih dahulu (input manual tidak diizinkan)."
+      )
+    }
+
+    if (deviceState.reg_captured_target !== "BOOK") {
+      throw new ServiceError(
+        422,
+        "TAG_TYPE_MISMATCH",
+        "UID ini tidak ditangkap pada Mode Registrasi Buku. Aktifkan Mode Registrasi Buku lalu pindai ulang."
+      )
+    }
+
+    if (deviceState.reg_captured_tag_type !== "STICKER") {
+      throw new ServiceError(
+        422,
+        "TAG_TYPE_MISMATCH",
+        `UID ${uid} bukan Stiker Buku NTAG 7-byte terverifikasi (SAK ${deviceState.reg_captured_sak ?? "-"}).`
+      )
+    }
+
+    const regCapturedMs = deviceState.reg_captured_at
+      ? Date.parse(deviceState.reg_captured_at)
+      : NaN
+    if (!Number.isFinite(regCapturedMs) || Date.now() - regCapturedMs > REG_CAPTURE_TTL_MS) {
+      throw new ServiceError(
+        422,
+        "SCAN_EXPIRED",
+        "Sesi tangkapan UID stiker buku sudah kedaluwarsa (> 5 menit). Silakan pindai ulang stiker buku."
+      )
+    }
+
     const memberCollision = db
       .prepare("SELECT nama FROM members WHERE uid_ktp = ?")
       .get(uid) as unknown as { nama: string } | undefined
@@ -1197,6 +1709,20 @@ export function createBook(input: {
          VALUES (?, ?, ?, 'TERSEDIA', ?)`
       )
       .run(uid, judul, kodeRak, nowIso)
+
+    // Lapis 3: Kembalikan alat otomatis ke mode TRANSAKSI dan bersihkan capture registrasi
+    db.prepare(
+      `UPDATE device_state
+       SET mode = 'TRANSAKSI',
+           mode_expires_at = NULL,
+           registration_target = NULL,
+           reg_captured_uid = NULL,
+           reg_captured_tag_type = NULL,
+           reg_captured_sak = NULL,
+           reg_captured_target = NULL,
+           reg_captured_at = NULL
+       WHERE id = 1`
+    ).run()
 
     return {
       id: Number(res.lastInsertRowid),
@@ -1250,6 +1776,18 @@ export function deleteBook(bookId: number): void {
       )
     }
 
+    const loanHistory = db
+      .prepare("SELECT COUNT(*) AS count FROM loans WHERE book_id = ?")
+      .get(bookId) as unknown as { count: number }
+
+    if (loanHistory.count > 0) {
+      throw new ServiceError(
+        409,
+        "BOOK_HAS_LOAN_HISTORY",
+        `Buku "${book.judul}" memiliki ${loanHistory.count} riwayat sirkulasi sehingga tidak dapat dihapus demi integritas log.`
+      )
+    }
+
     db.prepare("DELETE FROM books WHERE id = ?").run(bookId)
     return book.judul
   })
@@ -1269,14 +1807,21 @@ export function simulateLoanOverdue(loanId: number, days = 3): LoanRecord {
 
   const clampedDays = Math.min(Math.max(Math.round(days), 1), 60)
   const nowMs = Date.now()
+  // Kurangi 0.5 hari agar Math.ceil((now - due) / 1 hari) tepat = clampedDays hingga 12 jam ke depan
   const simulatedDueIso = new Date(
-    nowMs - clampedDays * MS_PER_DAY
-  ).toISOString()
-  const simulatedBorrowedIso = new Date(
-    nowMs - (clampedDays + LOAN_DURATION_DAYS) * MS_PER_DAY
+    nowMs - (clampedDays - 0.5) * MS_PER_DAY
   ).toISOString()
 
   const updated = withImmediateTransaction((db) => {
+    const state = getDeviceStateRow()
+    const loanDurationDays = Math.max(
+      1,
+      state.loan_duration_days ?? DEFAULT_LOAN_DURATION_DAYS
+    )
+    const simulatedBorrowedIso = new Date(
+      nowMs - (clampedDays - 0.5 + loanDurationDays) * MS_PER_DAY
+    ).toISOString()
+
     const existing = db
       .prepare("SELECT * FROM loans WHERE id = ?")
       .get(loanId) as unknown as { id: number; status: LoanStatus } | undefined
@@ -1322,6 +1867,96 @@ export function simulateLoanOverdue(loanId: number, days = 3): LoanRecord {
     "CONTROL",
     `Simulasi jatuh tempo lewat (${clampedDays} hari)`,
     `"${updated.book_judul}" dipinjam oleh ${updated.member_nama} siap diuji pengembalian terlambat`,
+    new Date(nowMs).toISOString()
+  )
+
+  return mapLoanRow(updated, nowMs)
+}
+
+export function extendLoanDueDate(
+  loanId: number,
+  extraDays?: number
+): LoanRecord {
+  if (!Number.isInteger(loanId) || loanId <= 0) {
+    throw new ServiceError(400, "INVALID_ID", "ID peminjaman tidak valid.")
+  }
+
+  const nowMs = Date.now()
+  let appliedDays = DEFAULT_LOAN_DURATION_DAYS
+
+  const updated = withImmediateTransaction((db) => {
+    const state = getDeviceStateRow()
+    const defaultDays = Math.max(
+      1,
+      state.loan_duration_days ?? DEFAULT_LOAN_DURATION_DAYS
+    )
+    appliedDays = Math.min(
+      Math.max(Math.round(extraDays ?? defaultDays), 1),
+      30
+    )
+
+    const existing = db
+      .prepare("SELECT id, due_at, status FROM loans WHERE id = ?")
+      .get(loanId) as unknown as
+      | { id: number; due_at: string; status: LoanStatus }
+      | undefined
+
+    if (!existing) {
+      throw new ServiceError(
+        404,
+        "NOT_FOUND",
+        "Transaksi peminjaman tidak ditemukan."
+      )
+    }
+
+    if (existing.status !== "DIPINJAM") {
+      throw new ServiceError(
+        409,
+        "LOAN_NOT_ACTIVE",
+        "Hanya peminjaman aktif yang dapat diperpanjang."
+      )
+    }
+
+    if (calculateLateDays(existing.due_at, nowMs) > 0) {
+      throw new ServiceError(
+        409,
+        "LOAN_OVERDUE",
+        "Peminjaman yang sudah melewati jatuh tempo tidak dapat diperpanjang. Kembalikan buku terlebih dahulu."
+      )
+    }
+
+    const existingDueMs = Date.parse(existing.due_at)
+    const baseMs = Number.isFinite(existingDueMs)
+      ? Math.max(existingDueMs, nowMs)
+      : nowMs
+    const nextDueIso = new Date(baseMs + appliedDays * MS_PER_DAY).toISOString()
+
+    db.prepare("UPDATE loans SET due_at = ? WHERE id = ?").run(
+      nextDueIso,
+      loanId
+    )
+
+    return db
+      .prepare(
+        `SELECT l.*,
+                m.nama AS member_nama,
+                m.nim AS member_nim,
+                m.uid_ktp,
+                b.judul AS book_judul,
+                b.kode_rak AS book_kode_rak,
+                b.uid_buku
+         FROM loans l
+         JOIN members m ON m.id = l.member_id
+         JOIN books b ON b.id = l.book_id
+         WHERE l.id = ?`
+      )
+      .get(loanId) as unknown as RawLoanRow
+  })
+
+  pushActivityEvent(
+    "CONTROL",
+    `Perpanjangan jatuh tempo (+${appliedDays} hari)`,
+    `"${updated.book_judul}" untuk ${updated.member_nama} diperpanjang ${appliedDays} hari`,
     new Date(nowMs).toISOString()
   )
 
