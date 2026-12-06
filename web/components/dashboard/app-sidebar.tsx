@@ -56,7 +56,7 @@ export function AppSidebar() {
         },
         {
           title: "Peminjaman",
-          href: "/sirkulasi",
+          href: "/peminjaman",
           icon: ArrowsLeftRightIcon,
           badge: kpi.active_loans > 0 ? kpi.active_loans : undefined,
         },

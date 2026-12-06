@@ -279,7 +279,7 @@ export function OverviewView() {
               <Button
                 variant="outline"
                 size="sm"
-                render={<Link href="/sirkulasi" />}
+                render={<Link href="/peminjaman" />}
                 nativeButton={false}
               >
                 Kelola
@@ -365,7 +365,7 @@ export function OverviewView() {
             <Button
               variant="outline"
               size="sm"
-              render={<Link href="/sirkulasi" />}
+              render={<Link href="/peminjaman" />}
               nativeButton={false}
             >
               Lihat peminjaman

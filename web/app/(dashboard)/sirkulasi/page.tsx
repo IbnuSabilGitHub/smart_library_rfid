@@ -1,9 +1,5 @@
-import { CirculationView } from "@/components/dashboard/circulation-view"
+import { redirect } from "next/navigation"
 
-export const metadata = {
-  title: "Peminjaman — Perpustakaan UMKT",
-}
-
-export default function CirculationPage() {
-  return <CirculationView />
+export default function SirkulasiRedirectPage() {
+  redirect("/peminjaman")
 }

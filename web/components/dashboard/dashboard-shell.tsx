@@ -41,7 +41,7 @@ const PAGE_TITLES: Record<string, { title: string; description: string }> = {
     description:
       "Ringkasan peminjaman, kondisi ruang buku, dan aktivitas terbaru",
   },
-  "/sirkulasi": {
+  "/peminjaman": {
     title: "Peminjaman",
     description:
       "Pantau buku yang sedang dipinjam, perpanjang, atau catat pengembalian",
