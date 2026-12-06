@@ -2,6 +2,8 @@ import fs from "node:fs"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 
+const FORCE = process.argv.includes("--force")
+
 const configuredPath = process.env.DATABASE_PATH?.trim()
 const dbPath = configuredPath
   ? path.isAbsolute(configuredPath)
@@ -37,8 +39,8 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS loans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE RESTRICT,
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE RESTRICT,
     borrowed_at TEXT NOT NULL,
     due_at TEXT NOT NULL,
     returned_at TEXT,
@@ -56,30 +58,82 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS device_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     mode TEXT NOT NULL DEFAULT 'TRANSAKSI' CHECK (mode IN ('TRANSAKSI', 'REGISTRASI')),
+    registration_target TEXT,
     mode_expires_at TEXT,
     mute_alarm INTEGER NOT NULL DEFAULT 0 CHECK (mute_alarm IN (0, 1)),
     test_buzzer_pending INTEGER NOT NULL DEFAULT 0 CHECK (test_buzzer_pending IN (0, 1)),
     humidity_threshold REAL NOT NULL DEFAULT 70.0,
     temp_threshold REAL NOT NULL DEFAULT 35.0,
+    loan_duration_days INTEGER NOT NULL DEFAULT 7,
+    max_active_loans INTEGER NOT NULL DEFAULT 2,
     env_alert_active INTEGER NOT NULL DEFAULT 0 CHECK (env_alert_active IN (0, 1)),
     last_alert_sent_at TEXT,
     last_scanned_uid TEXT,
+    last_scanned_tag_type TEXT,
+    last_scanned_sak TEXT,
     last_scanned_at TEXT,
     last_seen_at TEXT,
     last_scan_action TEXT,
     last_oled_title TEXT,
     last_oled_detail TEXT,
     last_buzzer TEXT,
-    last_led TEXT
+    last_led TEXT,
+    reg_captured_uid TEXT,
+    reg_captured_tag_type TEXT,
+    reg_captured_sak TEXT,
+    reg_captured_target TEXT,
+    reg_captured_at TEXT
   ) STRICT;
 
   CREATE INDEX IF NOT EXISTS idx_loans_member_status ON loans(member_id, status);
   CREATE INDEX IF NOT EXISTS idx_loans_book_status ON loans(book_id, status);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_loans_one_active_per_book ON loans(book_id) WHERE status = 'DIPINJAM';
   CREATE INDEX IF NOT EXISTS idx_loans_borrowed_at ON loans(borrowed_at DESC);
   CREATE INDEX IF NOT EXISTS idx_telemetry_recorded_at ON telemetry(recorded_at DESC);
 
   INSERT OR IGNORE INTO device_state (id) VALUES (1);
 `)
+
+const deviceCols = new Set(
+  db.prepare("PRAGMA table_info(device_state)").all().map((c) => c.name)
+)
+for (const [col, def] of [
+  ["registration_target", "TEXT"],
+  ["loan_duration_days", "INTEGER NOT NULL DEFAULT 7"],
+  ["max_active_loans", "INTEGER NOT NULL DEFAULT 2"],
+  ["last_scanned_tag_type", "TEXT"],
+  ["last_scanned_sak", "TEXT"],
+  ["reg_captured_uid", "TEXT"],
+  ["reg_captured_tag_type", "TEXT"],
+  ["reg_captured_sak", "TEXT"],
+  ["reg_captured_target", "TEXT"],
+  ["reg_captured_at", "TEXT"],
+]) {
+  if (!deviceCols.has(col)) {
+    db.exec(`ALTER TABLE device_state ADD COLUMN ${col} ${def}`)
+  }
+}
+
+const existingCounts = db
+  .prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM members) AS members,
+       (SELECT COUNT(*) FROM books) AS books,
+       (SELECT COUNT(*) FROM loans) AS loans`
+  )
+  .get()
+
+if (
+  !FORCE &&
+  (existingCounts.members > 0 || existingCounts.books > 0 || existingCounts.loans > 0)
+) {
+  db.close()
+  console.error(
+    `Database sudah berisi data (${existingCounts.members} anggota, ${existingCounts.books} buku, ${existingCounts.loans} transaksi).\n` +
+      "db:seed bersifat destruktif (menghapus data yang ada). Jalankan dengan --force untuk menimpa, atau gunakan 'npm run db:inject' untuk menambah data tanpa menghapus."
+  )
+  process.exit(1)
+}
 
 const nowMs = Date.now()
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -112,18 +166,18 @@ const insertBook = db.prepare(
   "INSERT INTO books (uid_buku, judul, kode_rak, status, created_at) VALUES (?, ?, ?, ?, ?)"
 )
 const b1 = Number(
-  insertBook.run("A1B2C3D4", "Sistem Embedded & ESP32", "RAK-TI-01", "DIPINJAM", iso(-20 * DAY_MS)).lastInsertRowid
+  insertBook.run("53A1B2C3D4E501", "Sistem Embedded & ESP32", "RAK-TI-01", "DIPINJAM", iso(-20 * DAY_MS)).lastInsertRowid
 )
 const b2 = Number(
-  insertBook.run("B2C3D4E5", "Jaringan Komputer Modern", "RAK-TI-02", "DIPINJAM", iso(-20 * DAY_MS)).lastInsertRowid
+  insertBook.run("53B2C3D4E5F602", "Jaringan Komputer Modern", "RAK-TI-02", "DIPINJAM", iso(-20 * DAY_MS)).lastInsertRowid
 )
-insertBook.run("C3D4E5F6", "Dasar Pemrograman Web Next.js", "RAK-TI-03", "TERSEDIA", iso(-18 * DAY_MS))
+insertBook.run("53C3D4E5F60703", "Dasar Pemrograman Web Next.js", "RAK-TI-03", "TERSEDIA", iso(-18 * DAY_MS))
 const b4 = Number(
-  insertBook.run("D4E5F607", "Basis Data Relasional & SQLite", "RAK-TI-04", "DIPINJAM", iso(-15 * DAY_MS)).lastInsertRowid
+  insertBook.run("53D4E5F6071804", "Basis Data Relasional & SQLite", "RAK-TI-04", "DIPINJAM", iso(-15 * DAY_MS)).lastInsertRowid
 )
-insertBook.run("E5F60718", "Arsitektur IoT & Protokol HTTP", "RAK-TI-01", "TERSEDIA", iso(-11 * DAY_MS))
+insertBook.run("53E5F607182905", "Arsitektur IoT & Protokol HTTP", "RAK-TI-01", "TERSEDIA", iso(-11 * DAY_MS))
 const b6 = Number(
-  insertBook.run("F6071829", "Rekayasa Perangkat Lunak", "RAK-TI-05", "TERSEDIA", iso(-9 * DAY_MS)).lastInsertRowid
+  insertBook.run("53F60718293A06", "Rekayasa Perangkat Lunak", "RAK-TI-05", "TERSEDIA", iso(-9 * DAY_MS)).lastInsertRowid
 )
 
 const insertLoan = db.prepare(
@@ -158,21 +212,31 @@ for (let i = 0; i < sampleTemps.length; i += 1) {
 db.prepare(
   `UPDATE device_state
    SET mode = 'TRANSAKSI',
+       registration_target = NULL,
        mode_expires_at = NULL,
        mute_alarm = 0,
        test_buzzer_pending = 0,
        humidity_threshold = 70.0,
        temp_threshold = 35.0,
+       loan_duration_days = 7,
+       max_active_loans = 2,
        env_alert_active = 0,
        last_alert_sent_at = NULL,
-       last_scanned_uid = 'B2C3D4E5',
+       last_scanned_uid = '53B2C3D4E5F602',
+       last_scanned_tag_type = 'STICKER',
+       last_scanned_sak = '0x00',
        last_scanned_at = ?,
        last_seen_at = ?,
        last_scan_action = 'SUCCESS',
        last_oled_title = 'Pinjam Berhasil',
        last_oled_detail = 'Jaringan Komputer...',
        last_buzzer = 'SHORT_2',
-       last_led = 'GREEN_SOLID'
+       last_led = 'GREEN_SOLID',
+       reg_captured_uid = NULL,
+       reg_captured_tag_type = NULL,
+       reg_captured_sak = NULL,
+       reg_captured_target = NULL,
+       reg_captured_at = NULL
    WHERE id = 1`
 ).run(iso(-35 * 1000), iso(-2 * 1000))
 

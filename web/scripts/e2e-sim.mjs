@@ -373,6 +373,32 @@ async function runSuite() {
     const r = await esp.tap({ uid: "ABCDE", uid_len: 2, sak: "0x99", tag_type: "EKTP" })
     assert(r.json.action === "DENIED" || r.status === 400, `UID 'ABCDE' (5 hex, uid_len 2) diterima: ${r.json?.action}`)
   })
+  await t("B10", "pesan OLED tidak membocorkan raw UID/SAK ke user", "BUG", async () => {
+    const assertNoRawUid = (res, uid, label) => {
+      const title = String(res.json?.oled_title ?? "")
+      const detail = String(res.json?.oled_detail ?? "")
+      const combined = `${title} ${detail}`.toUpperCase()
+      assert(!combined.includes(uid.toUpperCase()), `${label}: UID bocor ke OLED (${combined})`)
+      assert(!combined.includes("SAK"), `${label}: SAK bocor ke OLED (${combined})`)
+    }
+
+    await control({ mode: "REGISTRASI", registration_target: "MEMBER" })
+    const regUid = uid7(88, 1)
+    const rReg = await esp.tap(EKTP(regUid))
+    eq(rReg.json.action, "REGISTERED_UID", "action registrasi")
+    assertNoRawUid(rReg, regUid, "REGISTERED_UID")
+
+    const badUid = "08A1B2C3"
+    const rUnknown4 = await esp.tap(UNKNOWN4(badUid))
+    eq(rUnknown4.json.action, "DENIED", "action tag non-standar")
+    assertNoRawUid(rUnknown4, badUid, "Tag Non-Standar")
+
+    await control({ mode: "TRANSAKSI" })
+    const unregUid = "04DDDDDDDDDDDD"
+    const rUnreg = await esp.tap(EKTP(unregUid))
+    eq(rUnreg.json.action, "DENIED", "action tak terdaftar")
+    assertNoRawUid(rUnreg, unregUid, "Tidak Terdaftar")
+  })
   await control({ mode: "TRANSAKSI" })
 
   section("C. Sirkulasi (Soal 8 #4 - #11)")
@@ -643,6 +669,25 @@ async function runSuite() {
     const after = loansOf(await snapshot(), B4.uid).find((l) => l.id === loan.id)
     assert(after.is_overdue, "status telat terhapus")
   })
+  await t("G6", "perpanjangan loan aktif belum telat berhasil (200) & due_at bertambah", "BUG", async () => {
+    esp.timeoutSession()
+    eq((await esp.tap(EKTP(M2.uid))).json.action, "WAIT_BOOK", "tap e-KTP M2")
+    eq((await esp.tap(STICKER(B3.uid))).json.action, "SUCCESS", "pinjam B3")
+    esp.timeoutSession()
+
+    const loan = loansOf(await snapshot(), B3.uid).find((l) => l.status === "DIPINJAM")
+    assert(loan && !loan.is_overdue, "prasyarat: loan aktif B3 belum telat")
+    const oldDueMs = Date.parse(loan.due_at)
+
+    const r = await call("POST", `/api/loans/${loan.id}/extend`, { days: 5 })
+    eq(r.status, 200, "status extend")
+    eq(r.json?.ok, true, "ok extend")
+    const newDueMs = Date.parse(r.json?.loan?.due_at)
+    const addedDays = Math.round((newDueMs - oldDueMs) / 86_400_000)
+    eq(addedDays, 5, "tambahan hari jatuh tempo")
+
+    eq((await esp.tap(STICKER(B3.uid))).json.action, "SUCCESS", "kembalikan B3")
+  })
   if (isolated) {
     await t("G4", "DB menjamin maksimal 1 pinjaman aktif per buku (constraint, bukan hanya kode app)", "WEAK", async () => {
       const db = new DatabaseSync(isolated.dbPath)
@@ -678,6 +723,30 @@ async function runSuite() {
     const r = await call("GET", "/api/dashboard")
     assert(r.text.length < 100_000, `${(r.text.length / 1024).toFixed(1)} KB`)
   })
+
+  section("I. Rute dashboard & redirect")
+  for (const route of ["/", "/anggota", "/buku", "/peminjaman", "/pengaturan", "/teknis"]) {
+    await t("I1", `halaman ${route} merespons 200`, "BUG", async () => {
+      const res = await fetch(BASE + route, { redirect: "manual" })
+      eq(res.status, 200, `status ${route}`)
+    })
+  }
+  for (const [from, to] of [
+    ["/sirkulasi", "/peminjaman"],
+    ["/perangkat", "/pengaturan"],
+  ]) {
+    await t("I2", `rute lama ${from} redirect ke ${to}`, "BUG", async () => {
+      const res = await fetch(BASE + from, { redirect: "manual" })
+      assert(
+        res.status === 307 || res.status === 308,
+        `status redirect ${from} diharapkan 307/308, didapat ${res.status}`
+      )
+      const loc = res.headers.get("location") ?? ""
+      assert(loc.endsWith(to), `Location diharapkan mengarah ke ${to}, didapat ${JSON.stringify(loc)}`)
+      const target = await fetch(BASE + from)
+      eq(target.status, 200, "status akhir setelah redirect")
+    })
+  }
 
   if (SLOW) {
     section("S. Skenario lambat")
