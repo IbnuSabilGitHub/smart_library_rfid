@@ -24,6 +24,11 @@ namespace {
   constexpr uint32_t ENV_BEEP_PERIOD_MS = 1500UL;
   constexpr uint32_t ENV_BEEP_ON_MS     = 200UL;
 
+  // Pengingat berkala saat perangkat offline: ketukan ganda sangat singkat (40 ms) tiap 4,5 dtk agar lembut & tidak berisik
+  constexpr uint32_t OFFLINE_BEEP_PERIOD_MS = 4500UL;
+  constexpr uint32_t OFFLINE_TICK_MS        = 40UL;
+  constexpr uint32_t OFFLINE_TICK2_START_MS = 140UL;
+
   // State internal LED transaksi sementara
   LedPattern transientLedPattern   = LedPattern::OFF;
   uint32_t   transientLedUntilMs   = 0;
@@ -84,7 +89,17 @@ namespace {
       return;
     }
 
-    // Prioritas 2: Alarm lingkungan otomatis (aktif bila melewati batas & tidak di-mute)
+    // Prioritas 2: Pengingat lembut berulang saat perangkat OFFLINE (Wi-Fi atau Website putus)
+    if (!state.isOperational()) {
+      const uint32_t phase = nowMs % OFFLINE_BEEP_PERIOD_MS;
+      const bool softTick =
+          (phase < OFFLINE_TICK_MS) ||
+          (phase >= OFFLINE_TICK2_START_MS && phase < (OFFLINE_TICK2_START_MS + OFFLINE_TICK_MS));
+      writeBuzzerPin(softTick);
+      return;
+    }
+
+    // Prioritas 3: Alarm lingkungan otomatis (hanya aktif bila sistem online/tersinkron & tidak di-mute)
     if (state.envAlertActive && !state.muteAlarm) {
       const uint32_t phase = nowMs % ENV_BEEP_PERIOD_MS;
       writeBuzzerPin(phase < ENV_BEEP_ON_MS);
@@ -121,26 +136,32 @@ namespace {
   void updateLeds(uint32_t nowMs, const SystemState& state) {
     // Prioritas 1: Umpan balik transaksi sementara (mis. hijau/merah 3 detik)
     if (transientLedPattern != LedPattern::OFF) {
-      if ((int32_t)(nowMs - transientLedUntilMs) < 0) {
+      if (msUntil(transientLedUntilMs, nowMs) > 0) {
         applyLedPattern(transientLedPattern, nowMs);
         return;
       }
       transientLedPattern = LedPattern::OFF;
     }
 
-    // Prioritas 2: Sesi peminjaman aktif (menunggu tap buku <= 15 detik)
+    // Prioritas 2: Perangkat Offline (Wi-Fi atau Website putus) -> LED Merah menyala terus
+    if (!state.isOperational()) {
+      applyLedPattern(LedPattern::RED_SOLID, nowMs);
+      return;
+    }
+
+    // Prioritas 3: Sesi peminjaman aktif (menunggu tap buku <= 15 detik)
     if (state.hasActiveSession) {
       applyLedPattern(LedPattern::GREEN_BLINK, nowMs);
       return;
     }
 
-    // Prioritas 3: Peringatan bahaya suhu/kelembapan (tetap kedip merah meski suara di-mute)
+    // Prioritas 4: Peringatan bahaya suhu/kelembapan (tetap kedip merah meski suara di-mute)
     if (state.envAlertActive) {
       applyLedPattern(LedPattern::RED_BLINK, nowMs);
       return;
     }
 
-    // Prioritas 4: Mode Registrasi aktif ditandai kedipan hijau pelan
+    // Prioritas 5: Mode Registrasi aktif ditandai kedipan hijau pelan
     if (state.mode == DeviceMode::REGISTRASI) {
       const bool gentlePulse = ((nowMs / 600UL) % 2UL) == 0UL;
       writeLeds(gentlePulse, false);
@@ -196,6 +217,17 @@ void showTransactionLed(LedPattern pattern, uint32_t nowMs) {
                                   : TimingConfig::LED_SOLID_HOLD_MS;
   transientLedPattern = pattern;
   transientLedUntilMs = nowMs + holdDuration;
+}
+
+bool isBuzzerPulseActive(uint32_t nowMs, const SystemState& state) {
+  if (activeSeqSteps != nullptr && activeSeqIndex < activeSeqCount) {
+    return true;
+  }
+  if (!state.isOperational()) {
+    const uint32_t phase = nowMs % OFFLINE_BEEP_PERIOD_MS;
+    return phase < (OFFLINE_TICK2_START_MS + OFFLINE_TICK_MS);
+  }
+  return false;
 }
 
 void update(uint32_t nowMs, const SystemState& state) {

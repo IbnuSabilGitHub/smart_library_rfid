@@ -17,7 +17,8 @@ namespace ApiClient {
   bool hasPlaceholderCredentials();
 
   // Koneksi awal Wi-Fi saat setup() dengan batas tunggu singkat (tidak hang selamanya)
-  bool connectWifiAtBoot(uint32_t maxWaitMs);
+  using BootTickCallback = void (*)(uint32_t elapsedMs, uint32_t maxWaitMs);
+  bool connectWifiAtBoot(uint32_t maxWaitMs, BootTickCallback onTick = nullptr);
 
   // Menjaga koneksi Wi-Fi secara non-blocking di loop() (coba ulang tiap 10 detik)
   void maintainWifi(uint32_t nowMs, SystemState& state);

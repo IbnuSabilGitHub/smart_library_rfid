@@ -28,10 +28,11 @@ namespace {
   }
 
   void formatUidHex(const uint8_t* rawBytes, uint8_t len, char* outHex, size_t outSize) {
+    static constexpr char HEX_DIGITS[] = "0123456789ABCDEF";
     size_t pos = 0;
     for (uint8_t i = 0; i < len && (pos + 2) < outSize; i++) {
-      snprintf(outHex + pos, outSize - pos, "%02X", rawBytes[i]);
-      pos += 2;
+      outHex[pos++] = HEX_DIGITS[(rawBytes[i] >> 4) & 0x0FU];
+      outHex[pos++] = HEX_DIGITS[rawBytes[i] & 0x0FU];
     }
     outHex[pos] = '\0';
   }
@@ -88,7 +89,8 @@ bool initRfid() {
   rfidReader->PCD_SetAntennaGain(MFRC522::RxGain_max);
   Serial.printf("[RFID] Modul MFRC522 terdeteksi (VersionReg=0x%02X, Gain=MAX 48dB)\n", version);
 
-  rfidInitialized = true;
+  rfidInitialized  = true;
+  lastRfidHealthMs = millis();
   return true;
 }
 

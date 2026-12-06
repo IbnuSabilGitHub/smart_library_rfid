@@ -52,10 +52,10 @@ namespace HardwareConfig {
 // 3. INTERVAL WAKTU NON-BLOCKING (Berbasis millis(), Tanpa delay() Panjang)
 // ============================================================================
 namespace TimingConfig {
-  constexpr uint32_t WIFI_BOOT_WAIT_MS        = 4000UL;   // Batas tunggu Wi-Fi saat booting awal
+  constexpr uint32_t WIFI_BOOT_WAIT_MS        = 6000UL;   // Batas tunggu Wi-Fi saat booting awal
   constexpr uint32_t WIFI_RECONNECT_MS        = 10000UL;  // Interval coba sambung ulang Wi-Fi
   constexpr uint32_t SYNC_INTERVAL_MS         = 2000UL;   // Interval GET /api/device/sync normal
-  constexpr uint32_t SYNC_BACKOFF_MS          = 10000UL;  // Interval coba ulang sync bila server tak terjangkau
+  constexpr uint32_t SYNC_BACKOFF_MS          = 4000UL;   // Interval coba ulang sync bila server tak terjangkau
   constexpr uint32_t DHT_INTERVAL_MS          = 5000UL;   // Interval baca DHT11 & POST telemetri
   constexpr uint32_t RFID_POLL_INTERVAL_MS    = 80UL;     // Interval polling SPI RC522
   constexpr uint32_t RFID_HEALTH_CHECK_MS     = 10000UL;  // Cek kesehatan VersionReg RC522 saat runtime
@@ -64,9 +64,9 @@ namespace TimingConfig {
   constexpr uint32_t BORROW_SESSION_MS        = 15000UL;  // Timeout menunggu tap buku (15 dtk)
   constexpr uint32_t FEEDBACK_DISPLAY_MS      = 3500UL;   // Durasi tampil pesan transaksi di OLED
   constexpr uint32_t LED_SOLID_HOLD_MS        = 3000UL;   // Durasi nyala LED transaksi (3 dtk)
-  constexpr uint32_t OLED_REFRESH_MS          = 250UL;    // Interval penyegaran layar OLED
-  constexpr uint16_t HTTP_CONNECT_TIMEOUT_MS  = 800U;     // Timeout koneksi TCP ke server (LAN lokal)
-  constexpr uint16_t HTTP_RESPONSE_TIMEOUT_MS = 1500U;    // Timeout tunggu respon HTTP
+  constexpr uint32_t OLED_REFRESH_MS          = 150UL;    // Interval penyegaran layar OLED (~6.6 FPS, aman di I2C 100 kHz)
+  constexpr uint16_t HTTP_CONNECT_TIMEOUT_MS  = 1200U;    // Timeout koneksi TCP ke server (LAN lokal)
+  constexpr uint16_t HTTP_RESPONSE_TIMEOUT_MS = 2000U;    // Timeout tunggu respon HTTP
 }
 
 // ============================================================================

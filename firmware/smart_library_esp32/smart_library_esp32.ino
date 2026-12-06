@@ -30,6 +30,36 @@ namespace {
   uint32_t lastSyncMs      = 0;
   uint32_t syncIntervalMs  = TimingConfig::SYNC_INTERVAL_MS;
   uint32_t lastDhtMs       = 0;
+  uint8_t  httpFailStreak  = 0;
+  bool     wasOperational  = false;
+
+  OledIcon iconForScanAction(const ScanResult& scan) {
+    if (!scan.httpOk) {
+      return OledIcon::ERROR;
+    }
+    switch (scan.action) {
+      case ScanAction::REGISTERED_UID:
+      case ScanAction::SUCCESS:
+        return OledIcon::SUCCESS;
+      case ScanAction::WAIT_BOOK:
+        return OledIcon::WAIT;
+      case ScanAction::RETURN_LATE:
+        return OledIcon::WARNING;
+      case ScanAction::SESSION_CANCELLED:
+        return OledIcon::INFO;
+      case ScanAction::DENIED:
+      case ScanAction::UNKNOWN:
+      default:
+        return OledIcon::ERROR;
+    }
+  }
+
+  void onWifiBootTick(uint32_t elapsedMs, uint32_t maxWaitMs) {
+    const uint32_t pct = (maxWaitMs > 0)
+                           ? (40UL + (elapsedMs * 55UL) / maxWaitMs)
+                           : 70UL;
+    DisplayOled::showBootProgress(pct, true);
+  }
 
   void clearBorrowSession() {
     gState.hasActiveSession     = false;
@@ -49,10 +79,82 @@ namespace {
     gState.sessionStartedAtMs = nowMs;
   }
 
-  // 1. Sinkronisasi mode, ambang batas, status mute, & perintah /test (tiap 2 dtk; backoff 10 dtk bila gagal)
+  void applySyncPayload(const SyncPayload& sync, uint32_t nowMs, bool allowRemoteTest) {
+    // Bila berpindah ke Mode Registrasi saat ada sesi pinjam aktif, batalkan sesi
+    if (gState.mode != sync.mode && sync.mode == DeviceMode::REGISTRASI && gState.hasActiveSession) {
+      clearBorrowSession();
+    }
+
+    gState.mode               = sync.mode;
+    gState.registrationTarget = sync.registrationTarget;
+    gState.muteAlarm          = sync.muteAlarm;
+    gState.humidityThreshold  = sync.humidityThreshold;
+    gState.tempThreshold      = sync.tempThreshold;
+
+    // Evaluasi ulang ambang batas baru seketika terhadap pembacaan DHT11 terakhir
+    Sensors::evaluateLocalEnvironmentAlert(gState);
+
+    // Eksekusi perintah Test Buzzer satu kali dari Web Dashboard / Telegram Bot
+    if (allowRemoteTest && sync.testBuzzer) {
+      Serial.println(F("[REMOTE] Menerima perintah Test Buzzer dari server."));
+      const uint32_t renderMs = millis();
+      DisplayOled::setFeedback(gState, "Test Buzzer", "Perintah Remote", renderMs, 2500UL, OledIcon::INFO);
+      DisplayOled::update(renderMs, gState, true);
+      const uint32_t cueMs = millis();
+      Actuators::playBuzzer(BuzzerPattern::TEST_REMOTE, cueMs);
+      Actuators::showTransactionLed(LedPattern::GREEN_BLINK, cueMs);
+    }
+  }
+
+  // Pantau transisi Operational <-> Offline: segera bunyikan buzzer, nyalakan LED Merah, & alihkan OLED
+  void handleOperationalTransition(uint32_t nowMs) {
+    const bool operationalNow = gState.isOperational();
+    if (operationalNow == wasOperational) {
+      return;
+    }
+    wasOperational = operationalNow;
+
+    if (!operationalNow) {
+      Serial.printf("[STATUS] PERANGKAT OFFLINE (%s)! Menonaktifkan layanan & menyalakan indikator merah.\n",
+                    gState.authError ? "API Key ditolak" : (gState.wifiConnected ? "Website tidak terjangkau" : "Wi-Fi terputus"));
+      clearBorrowSession();
+      gState.hasFeedbackMessage = false;
+      gState.envAlertActive     = false;
+
+      if (!gState.wifiConnected && msUntil(gState.nextRetryAtMs, nowMs) <= 0) {
+        gState.nextRetryAtMs = nowMs + TimingConfig::WIFI_RECONNECT_MS;
+        gState.retryPeriodMs = TimingConfig::WIFI_RECONNECT_MS;
+      } else if (gState.wifiConnected && msUntil(gState.nextRetryAtMs, nowMs) <= 0) {
+        gState.nextRetryAtMs = nowMs + TimingConfig::SYNC_BACKOFF_MS;
+        gState.retryPeriodMs = TimingConfig::SYNC_BACKOFF_MS;
+      }
+
+      DisplayOled::update(nowMs, gState, true);
+      const uint32_t cueMs = millis();
+      Actuators::showTransactionLed(LedPattern::OFF, cueMs);
+      Actuators::playBuzzer(BuzzerPattern::FAST_3, cueMs);
+    } else {
+      Serial.println(F("[STATUS] Wi-Fi & Website terhubung + tersinkron. Perangkat SIAP operasional."));
+      httpFailStreak       = 0;
+      gState.authError     = false;
+      gState.nextRetryAtMs = 0;
+      gState.retryPeriodMs = 0;
+      lastDhtMs            = 0;  // Segera baca DHT11 & kirim telemetri dengan threshold terbaru
+      DisplayOled::update(nowMs, gState, true);
+      const uint32_t cueMs = millis();
+      Actuators::playBootCue(cueMs);
+      Actuators::playBuzzer(BuzzerPattern::SHORT_1, cueMs);
+    }
+  }
+
+  // 1. Sinkronisasi mode, ambang batas, status mute, & perintah /test (tiap 2 dtk; backoff 4 dtk bila gagal)
   void processRemoteSync(uint32_t nowMs) {
     if (!gState.wifiConnected) {
-      syncIntervalMs = TimingConfig::SYNC_INTERVAL_MS;
+      gState.serverReachable = false;
+      gState.authError       = false;
+      httpFailStreak         = 0;
+      syncIntervalMs         = TimingConfig::SYNC_INTERVAL_MS;
+      lastSyncMs             = 0;
       return;
     }
     // Tunda sync saat sesi pinjam 15 dtk aktif agar polling tap buku tetap responsif
@@ -66,40 +168,35 @@ namespace {
 
     SyncPayload sync{};
     if (!ApiClient::fetchSyncState(sync)) {
+      const uint32_t afterSyncMs = millis();
+      lastSyncMs = afterSyncMs;
+      httpFailStreak++;
+
+      // Bila 401 API Key salah, langsung vonis non-operasional tanpa retry cepat 600 ms
+      if (!sync.authError && gState.serverReachable && httpFailStreak < 2) {
+        syncIntervalMs = 600UL;
+        return;
+      }
+      gState.authError       = sync.authError;
       gState.serverReachable = false;
       syncIntervalMs         = TimingConfig::SYNC_BACKOFF_MS;
+      gState.nextRetryAtMs   = afterSyncMs + TimingConfig::SYNC_BACKOFF_MS;
+      gState.retryPeriodMs   = TimingConfig::SYNC_BACKOFF_MS;
       return;
     }
 
+    httpFailStreak         = 0;
+    gState.authError       = false;
     gState.serverReachable = true;
     syncIntervalMs         = TimingConfig::SYNC_INTERVAL_MS;
-
-    // Bila berpindah ke Mode Registrasi saat ada sesi pinjam aktif, batalkan sesi
-    if (gState.mode != sync.mode && sync.mode == DeviceMode::REGISTRASI && gState.hasActiveSession) {
-      clearBorrowSession();
-    }
-
-    gState.mode               = sync.mode;
-    gState.registrationTarget = sync.registrationTarget;
-    gState.muteAlarm          = sync.muteAlarm;
-    gState.humidityThreshold = sync.humidityThreshold;
-    gState.tempThreshold     = sync.tempThreshold;
-
-    // Evaluasi ulang ambang batas baru seketika terhadap pembacaan DHT11 terakhir
-    Sensors::evaluateLocalEnvironmentAlert(gState);
-
-    // Eksekusi perintah Test Buzzer satu kali dari Web Dashboard / Telegram Bot
-    if (sync.testBuzzer) {
-      Serial.println(F("[REMOTE] Menerima perintah Test Buzzer dari server."));
-      Actuators::playBuzzer(BuzzerPattern::TEST_REMOTE, nowMs);
-      Actuators::showTransactionLed(LedPattern::GREEN_BLINK, nowMs);
-      DisplayOled::setFeedback(gState, "Test Buzzer", "Perintah Remote", nowMs, 2500UL);
-      DisplayOled::update(nowMs, gState, true);
-    }
+    applySyncPayload(sync, millis(), true);
   }
 
-  // 2. Pembacaan DHT11, evaluasi alarm lokal, & pengiriman telemetri (tiap 5 dtk)
+  // 2. Pembacaan DHT11 & pengiriman telemetri (hanya aktif saat Wi-Fi & Website sinkron)
   void processEnvironmentMonitoring(uint32_t nowMs) {
+    if (!gState.isOperational()) {
+      return;
+    }
     if (lastDhtMs != 0 && (nowMs - lastDhtMs < TimingConfig::DHT_INTERVAL_MS)) {
       return;
     }
@@ -129,12 +226,23 @@ namespace {
     if (gState.wifiConnected && gState.serverReachable) {
       const TelemetryResult res = ApiClient::postTelemetry(gState.temperature, gState.humidity);
       if (res.httpOk) {
+        httpFailStreak         = 0;
         gState.serverReachable = true;
         gState.envAlertActive  = res.envAlertActive;
         gState.muteAlarm       = res.muteAlarm;
       } else {
-        gState.serverReachable = false;
-        syncIntervalMs         = TimingConfig::SYNC_BACKOFF_MS;
+        httpFailStreak++;
+        // Jangan langsung vonis offline karena 1 paket telemetri hilang; jadwalkan verifikasi /sync 600 ms
+        if (httpFailStreak < 2) {
+          lastSyncMs     = millis();
+          syncIntervalMs = 600UL;
+        } else {
+          const uint32_t failMs  = millis();
+          gState.serverReachable = false;
+          syncIntervalMs         = TimingConfig::SYNC_BACKOFF_MS;
+          gState.nextRetryAtMs   = failMs + TimingConfig::SYNC_BACKOFF_MS;
+          gState.retryPeriodMs   = TimingConfig::SYNC_BACKOFF_MS;
+        }
       }
     }
   }
@@ -149,7 +257,7 @@ namespace {
       Serial.printf("[SESI] Timeout 15 detik habis untuk %s. Kembali ke IDLE.\n",
                     gState.activeMemberName);
       clearBorrowSession();
-      DisplayOled::setFeedback(gState, "Sesi Berakhir", "Waktu > 15 Detik", nowMs, 2000UL);
+      DisplayOled::setFeedback(gState, "Sesi Berakhir", "Waktu > 15 Detik", nowMs, 2000UL, OledIcon::WARNING);
       DisplayOled::update(nowMs, gState, true);
     }
   }
@@ -171,12 +279,12 @@ namespace {
         scannedTag.tagType
     );
 
-    // Bila Wi-Fi sedang putus, tolak transaksi sirkulasi dengan umpan balik jelas
-    if (!gState.wifiConnected) {
-      Actuators::playBuzzer(BuzzerPattern::FAST_3, nowMs);
-      Actuators::showTransactionLed(LedPattern::RED_SOLID, nowMs);
-      DisplayOled::setFeedback(gState, "Server Offline", "Cek Wi-Fi/Hotspot", nowMs);
+    // Perangkat wajib online (Wi-Fi + Website sinkron). Jika salah satu offline, langsung tolak instan.
+    if (!gState.isOperational()) {
       DisplayOled::update(nowMs, gState, true);
+      const uint32_t cueMs = millis();
+      Actuators::playBuzzer(BuzzerPattern::FAST_3, cueMs);
+      Actuators::showTransactionLed(LedPattern::RED_SOLID, cueMs);
       return;
     }
 
@@ -185,22 +293,30 @@ namespace {
     const uint32_t afterHttpMs = millis();
 
     gState.serverReachable = scan.httpOk;
-
-    // Bunyikan buzzer sesuai kontrak respons server
-    Actuators::playBuzzer(scan.buzzer, afterHttpMs);
-
-    // Perbarui sesi peminjaman & indikator LED berdasarkan aksi server
-    if (scan.httpOk && scan.action == ScanAction::WAIT_BOOK && scan.activeMemberUid[0] != '\0') {
-      startBorrowSession(scan.activeMemberUid, scan.activeMemberName, afterHttpMs);
-      // Tampilkan sapaan singkat 1.5 detik lalu lanjut hitung mundur sesi di OLED
-      DisplayOled::setFeedback(gState, scan.oledTitle, scan.oledDetail, afterHttpMs, 1500UL);
-    } else {
-      clearBorrowSession();
-      Actuators::showTransactionLed(scan.led, afterHttpMs);
-      DisplayOled::setFeedback(gState, scan.oledTitle, scan.oledDetail, afterHttpMs);
+    if (!scan.httpOk) {
+      gState.authError     = scan.authError;
+      syncIntervalMs       = TimingConfig::SYNC_BACKOFF_MS;
+      gState.nextRetryAtMs = afterHttpMs + TimingConfig::SYNC_BACKOFF_MS;
+      gState.retryPeriodMs = TimingConfig::SYNC_BACKOFF_MS;
+      handleOperationalTransition(afterHttpMs);
+      return;
     }
 
-    DisplayOled::update(afterHttpMs, gState, true);
+    // Render OLED dahulu (~94 ms I2C), baru mulai pola buzzer/LED agar durasi ketukan presisi
+    const OledIcon feedbackIcon = iconForScanAction(scan);
+    if (scan.httpOk && scan.action == ScanAction::WAIT_BOOK && scan.activeMemberUid[0] != '\0') {
+      startBorrowSession(scan.activeMemberUid, scan.activeMemberName, afterHttpMs);
+      DisplayOled::setFeedback(gState, scan.oledTitle, scan.oledDetail, afterHttpMs, 1500UL, feedbackIcon);
+      DisplayOled::update(afterHttpMs, gState, true);
+      Actuators::playBuzzer(scan.buzzer, millis());
+    } else {
+      clearBorrowSession();
+      DisplayOled::setFeedback(gState, scan.oledTitle, scan.oledDetail, afterHttpMs, TimingConfig::FEEDBACK_DISPLAY_MS, feedbackIcon);
+      DisplayOled::update(afterHttpMs, gState, true);
+      const uint32_t cueMs = millis();
+      Actuators::showTransactionLed(scan.led, cueMs);
+      Actuators::playBuzzer(scan.buzzer, cueMs);
+    }
   }
 }  // namespace
 
@@ -224,42 +340,79 @@ void setup() {
   // 2. Siapkan bus I2C 100 kHz (OLED 0x3C), RFID-RC522 (SPI), dan sensor DHT11
   Sensors::initI2CBus();
   gState.oledReady = DisplayOled::init();
-  DisplayOled::showBootScreen("Inisialisasi Sensor...");
+  DisplayOled::playBootSplash();
+  DisplayOled::showBootProgress(20UL, false);
 
   gState.rfidReady = Sensors::initRfid();
   Sensors::initDht();
+  DisplayOled::showBootProgress(40UL, false);
 
-  // 3. Hubungkan ke Wi-Fi 2.4 GHz (Hotspot)
-  DisplayOled::showBootScreen("Menghubungkan Wi-Fi...");
-  gState.wifiConnected = ApiClient::connectWifiAtBoot(TimingConfig::WIFI_BOOT_WAIT_MS);
+  // 3. Hubungkan ke Wi-Fi 2.4 GHz (Hotspot) dengan animasi progres langsung
+  gState.wifiConnected = ApiClient::connectWifiAtBoot(
+      TimingConfig::WIFI_BOOT_WAIT_MS,
+      onWifiBootTick);
 
-  // 4. Berikan isyarat siap (kedip LED hijau 1x) dan tampilkan layar utama
+  // 4. Wajib cek & sync dengan Website server sebelum dinyatakan siap operasional
+  if (gState.wifiConnected) {
+    DisplayOled::showBootProgress(92UL, true);
+    SyncPayload initialSync{};
+    if (ApiClient::fetchSyncState(initialSync)) {
+      lastSyncMs             = millis();
+      gState.authError       = false;
+      gState.serverReachable = true;
+      syncIntervalMs         = TimingConfig::SYNC_INTERVAL_MS;
+      applySyncPayload(initialSync, lastSyncMs, false);
+    } else {
+      lastSyncMs             = millis();
+      gState.authError       = initialSync.authError;
+      gState.serverReachable = false;
+      syncIntervalMs         = TimingConfig::SYNC_BACKOFF_MS;
+      gState.nextRetryAtMs   = lastSyncMs + TimingConfig::SYNC_BACKOFF_MS;
+      gState.retryPeriodMs   = TimingConfig::SYNC_BACKOFF_MS;
+    }
+  } else {
+    gState.serverReachable = false;
+    gState.nextRetryAtMs   = millis() + TimingConfig::WIFI_RECONNECT_MS;
+    gState.retryPeriodMs   = TimingConfig::WIFI_RECONNECT_MS;
+  }
+
+  // 5. Render OLED awal DAHULU, baru mulai buzzer/LED dengan millis() segar
+  //    agar pulsa awal buzzer tidak tertahan selama transfer I2C OLED.
+  wasOperational = gState.isOperational();
+  DisplayOled::playBootReadyCue(wasOperational);
+  DisplayOled::update(millis(), gState, true);
+
   const uint32_t bootDoneMs = millis();
-  Actuators::playBootCue(bootDoneMs);
-  DisplayOled::setFeedback(
-      gState,
-      "Sistem Siap",
-      gState.wifiConnected ? "Mode Transaksi" : "Mode Lokal/Offline",
-      bootDoneMs,
-      2000UL);
-  DisplayOled::update(bootDoneMs, gState, true);
-
-  Serial.println(F("[SISTEM] Inisialisasi selesai. Memasuki loop non-blocking."));
+  if (wasOperational) {
+    Actuators::playBootCue(bootDoneMs);
+    Serial.println(F("[SISTEM] Wi-Fi & Website sinkron! Perangkat SIAP operasional."));
+  } else {
+    Actuators::playBuzzer(BuzzerPattern::FAST_3, bootDoneMs);
+    Actuators::showTransactionLed(LedPattern::RED_SOLID, bootDoneMs);
+    Serial.printf("[SISTEM] PERANGKAT OFFLINE (%s)! Menyalakan buzzer, LED merah, & layar offline.\n",
+                  gState.authError ? "API Key ditolak" : (gState.wifiConnected ? "Website tidak terjangkau" : "Wi-Fi gagal terhubung"));
+  }
 }
 
 // ============================================================================
 // FUNGSI LOOP UTAMA (Non-Blocking Berbasis millis())
 // ============================================================================
 void loop() {
-  const uint32_t nowMs = millis();
+  uint32_t nowMs = millis();
 
   Actuators::update(nowMs, gState);
   ApiClient::maintainWifi(nowMs, gState);
 
   processRemoteSync(nowMs);
+  nowMs = millis();  // Segarkan waktu pasca-HTTP agar durasi buzzer/LED tetap presisi
+  handleOperationalTransition(nowMs);
+
   processEnvironmentMonitoring(nowMs);
+  nowMs = millis();
+  handleOperationalTransition(nowMs);
+
   processBorrowSessionTimeout(nowMs);
   processRfidTransaction(nowMs);
 
-  DisplayOled::update(nowMs, gState);
+  DisplayOled::update(millis(), gState);
 }
