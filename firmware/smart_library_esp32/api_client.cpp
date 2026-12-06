@@ -53,6 +53,7 @@ bool hasPlaceholderCredentials() {
 
 bool connectWifiAtBoot(uint32_t maxWaitMs) {
   WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   WiFi.setAutoReconnect(true);
 
   if (hasPlaceholderCredentials()) {
@@ -145,8 +146,9 @@ bool fetchSyncState(SyncPayload& outPayload) {
     return false;
   }
 
-  outPayload.mode              = parseDeviceMode(doc["mode"] | "TRANSAKSI");
-  outPayload.muteAlarm         = doc["mute_alarm"] | false;
+  outPayload.mode               = parseDeviceMode(doc["mode"] | "TRANSAKSI");
+  outPayload.registrationTarget = parseRegistrationTarget(doc["registration_target"] | "");
+  outPayload.muteAlarm          = doc["mute_alarm"] | false;
   outPayload.testBuzzer        = doc["test_buzzer"] | false;
   outPayload.humidityThreshold = doc["humidity_threshold"] | ThresholdDefaults::HUMIDITY_MAX;
   outPayload.tempThreshold     = doc["temp_threshold"] | ThresholdDefaults::TEMP_MAX;
@@ -196,7 +198,7 @@ TelemetryResult postTelemetry(float temperature, float humidity) {
   return result;
 }
 
-ScanResult postRfidScan(const char* uidHex, const char* activeMemberUid) {
+ScanResult postRfidScan(const RfidTagInfo& tag, const char* activeMemberUid) {
   ScanResult result{};
   result.httpOk        = false;
   result.transactionOk = false;
@@ -215,15 +217,21 @@ ScanResult postRfidScan(const char* uidHex, const char* activeMemberUid) {
   char url[160] = {0};
   buildEndpointUrl("/api/device/scan", url, sizeof(url));
 
+  char sakHex[8] = {0};
+  snprintf(sakHex, sizeof(sakHex), "0x%02X", tag.sak);
+
   JsonDocument reqDoc;
-  reqDoc["uid"] = uidHex;
+  reqDoc["uid"]      = tag.uidHex;
+  reqDoc["uid_len"]  = tag.uidLength;
+  reqDoc["sak"]      = sakHex;
+  reqDoc["tag_type"] = tag.tagType;
   if (activeMemberUid != nullptr && activeMemberUid[0] != '\0') {
     reqDoc["active_member_uid"] = activeMemberUid;
   } else {
     reqDoc["active_member_uid"] = nullptr;
   }
 
-  char requestBody[128] = {0};
+  char requestBody[192] = {0};
   serializeJson(reqDoc, requestBody, sizeof(requestBody));
 
   WiFiClient client;
@@ -256,6 +264,12 @@ ScanResult postRfidScan(const char* uidHex, const char* activeMemberUid) {
     return result;
   }
 
+  if (statusCode < 200 || statusCode >= 300) {
+    copyJsonString("Error Server", result.oledTitle, sizeof(result.oledTitle));
+    snprintf(result.oledDetail, sizeof(result.oledDetail), "HTTP %d", statusCode);
+    return result;
+  }
+
   result.httpOk        = true;
   result.transactionOk = resDoc["ok"] | false;
   result.action        = parseScanAction(resDoc["action"] | "");
@@ -265,11 +279,11 @@ ScanResult postRfidScan(const char* uidHex, const char* activeMemberUid) {
   copyJsonString(resDoc["active_member_uid"] | "",  result.activeMemberUid,  sizeof(result.activeMemberUid));
   copyJsonString(resDoc["active_member_name"] | "", result.activeMemberName, sizeof(result.activeMemberName));
   copyJsonString(resDoc["oled_title"] | "Respon",   result.oledTitle,        sizeof(result.oledTitle));
-  copyJsonString(resDoc["oled_detail"] | uidHex,    result.oledDetail,       sizeof(result.oledDetail));
+  copyJsonString(resDoc["oled_detail"] | tag.uidHex, result.oledDetail,      sizeof(result.oledDetail));
 
   const char* serverMsg = resDoc["message"] | "";
   Serial.printf("[SCAN] UID=%s -> Action=%s | OLED=\"%s / %s\" | %s\n",
-                uidHex,
+                tag.uidHex,
                 resDoc["action"] | "?",
                 result.oledTitle,
                 result.oledDetail,

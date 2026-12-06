@@ -29,5 +29,5 @@ namespace ApiClient {
   TelemetryResult postTelemetry(float temperature, float humidity);
 
   // POST /api/device/scan
-  ScanResult postRfidScan(const char* uidHex, const char* activeMemberUid);
+  ScanResult postRfidScan(const RfidTagInfo& tag, const char* activeMemberUid);
 }

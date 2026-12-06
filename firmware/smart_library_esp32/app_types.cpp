@@ -36,3 +36,10 @@ DeviceMode parseDeviceMode(const char* raw) {
   }
   return DeviceMode::TRANSAKSI;
 }
+
+RegistrationTarget parseRegistrationTarget(const char* raw) {
+  if (!raw) return RegistrationTarget::NONE;
+  if (strcmp(raw, "MEMBER") == 0) return RegistrationTarget::MEMBER;
+  if (strcmp(raw, "BOOK") == 0)   return RegistrationTarget::BOOK;
+  return RegistrationTarget::NONE;
+}

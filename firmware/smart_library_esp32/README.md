@@ -1,6 +1,6 @@
 # Firmware ESP32 — Smart Library RFID & IoT (Perpustakaan UMKT)
 
-Firmware modular berbasis **non-blocking `millis()`** untuk perangkat keras sirkulasi dan pemantauan ruang buku Perpustakaan UMKT (Kelompok 21).
+Firmware modular berbasis **non-blocking `millis()`** untuk perangkat keras sirkulasi dan pemantauan ruang buku Perpustakaan UMKT (Kelompok 21), menggunakan **RFID-RC522 (MFRC522 SPI 13,56 MHz)**, **OLED 0.96" I2C**, **DHT11**, **Active Buzzer**, dan **LED Hijau/Merah**.
 
 ---
 
@@ -11,13 +11,36 @@ Setiap file memiliki satu tanggung jawab spesifik dan otomatis tampil sebagai *t
 | File | Tanggung Jawab |
 |---|---|
 | `smart_library_esp32.ino` | Entry point utama (`setup()` & `loop()`) yang mengoordinasikan alur sistem sesuai Flowchart Soal 5 |
-| `config.h` | Konstanta terpusat: pemetaan pin GPIO, alamat & clock I2C (`100 kHz`), interval waktu, dan *default threshold* |
+| `config.h` | Konstanta terpusat: pemetaan pin GPIO (SPI RC522, I2C OLED `100 kHz`, DHT11, aktuator), interval waktu, dan *default threshold* |
 | `secrets.example.h` | Template kredensial Wi-Fi, URL server Next.js, dan `DEVICE_API_KEY` (salin menjadi `secrets.h`) |
 | `app_types.h` / `app_types.cpp` | Definisi `enum`, `struct`, dan `SystemState` yang selaras dengan `web/lib/types.ts` |
 | `actuators.h` / `actuators.cpp` | Sequencer pola bunyi **Active Buzzer** & kedipan **LED Hijau/Merah** tanpa `delay()` pemblokir |
-| `sensors.h` / `sensors.cpp` | Diagnostik **I2C Scanner**, pembacaan UID 4–7 byte **PN532** (+ *debounce* 3 detik), serta bacaan **DHT11** & evaluasi histeresis lokal |
+| `sensors.h` / `sensors.cpp` | Pembacaan UID 4–7 byte **RFID-RC522 (SPI)** (+ *debounce* 3 detik & `RxGain_max`), **I2C Scanner** OLED, serta bacaan **DHT11** & evaluasi histeresis lokal |
 | `display_oled.h` / `display_oled.cpp` | Tata letak 3 zona pada layar **OLED 0.96" SSD1306 (`128x64`)** termasuk hitung mundur sesi pinjam `15 detik` |
 | `api_client.h` / `api_client.cpp` | Auto-reconnect Wi-Fi non-blocking & klien HTTP REST (`GET /sync`, `POST /telemetry`, `POST /scan`) dengan header `X-API-Key` |
+
+---
+
+## Pemetaan Pin ESP32 DevKit (Bebas Konflik 30-pin & 38-pin)
+
+> **PERINGATAN KERAS DAYA RC522:** Modul **RFID-RC522 WAJIB dihubungkan ke `3V3` (`3.3V`)**. Jangan pernah menyambungkan pin `3.3V` RC522 ke pin `5V`/`VIN` ESP32 karena dapat merusak chip MFRC522 dan mengganggu jalur logika `3.3V` ESP32.
+
+| Komponen | Pin Komponen | Pin ESP32 | Jalur / Keterangan |
+|---|---|---|---|
+| **RFID-RC522 (SPI)** | `3.3V` | `3V3` | **WAJIB 3.3V ONLY** |
+| | `GND` | `GND` | Ground bersama |
+| | `SDA` (SS / CS) | `GPIO 23` | Chip Select SPI via GPIO Matrix |
+| | `SCK` | `GPIO 19` | Clock SPI via GPIO Matrix |
+| | `MOSI` | `GPIO 18` | Data Out ESP32 -> RC522 (SPI via GPIO Matrix) |
+| | `MISO` | `GPIO 5` | Data In RC522 -> ESP32 (SPI via GPIO Matrix) |
+| | `RST` | `GPIO 4` | Reset hardware RC522 |
+| | `IRQ` | *(Tidak dipakai / `NC`)* | Biarkan kosong |
+| **OLED 0.96" I2C** | `VCC` / `GND` | `3V3` / `GND` | Alamat I2C `0x3C` (cek urutan label PCB OLED!) |
+| | `SDA` / `SCL` | `GPIO 27` / `GPIO 14` | Bus I2C `100 kHz` sisi kiri ESP32 (hindari `GPIO 12` & `GPIO 34–39`) |
+| **Sensor DHT11** | `VCC` / `DATA` / `GND` | `3V3` / `GPIO 33` / `GND` | Tambah resistor pull-up `10 kΩ` bila 4-pin polos |
+| **Active Buzzer 2-Pin** | `Kaki Panjang (+)` / `Kaki Pendek (-)` | `GPIO 32` / `GND` | Gunakan R seri `100 Ω` (aman untuk pin) atau transistor NPN + R `1 kΩ` |
+| **LED Hijau** | `Anoda (+)` -> R `220 Ω` | `GPIO 26` / `GND` | Katoda (`-`) ke `GND` |
+| **LED Merah** | `Anoda (+)` -> R `220 Ω` | `GPIO 25` / `GND` | Katoda (`-`) ke `GND` |
 
 ---
 
@@ -43,15 +66,15 @@ Setiap file memiliki satu tanggung jawab spesifik dan otomatis tampil sebagai *t
 Board Core: **`esp32:esp32`** (Espressif Systems).
 
 Library yang digunakan:
-- `Adafruit PN532` (beserta `Adafruit BusIO`)
-- `Adafruit SSD1306` & `Adafruit GFX Library`
+- `MFRC522` (by GithubCommunity / Miguel Balboa)
+- `Adafruit SSD1306` & `Adafruit GFX Library` (beserta `Adafruit BusIO`)
 - `DHT sensor library` & `Adafruit Unified Sensor`
 - `ArduinoJson` (v7.x)
 
 Instalasi cepat menggunakan **Arduino CLI**:
 
 ```powershell
-arduino-cli lib install "Adafruit PN532" "Adafruit SSD1306" "Adafruit GFX Library" "DHT sensor library" "Adafruit Unified Sensor" "ArduinoJson"
+arduino-cli lib install "MFRC522" "Adafruit SSD1306" "Adafruit GFX Library" "DHT sensor library" "Adafruit Unified Sensor" "ArduinoJson"
 ```
 
 ---
@@ -73,11 +96,11 @@ arduino-cli upload -p COM3 --fqbn esp32:esp32:esp32 firmware/smart_library_esp32
 ### Opsi B — Menggunakan Arduino IDE 2.x
 1. Buka file `firmware/smart_library_esp32/smart_library_esp32.ino` (seluruh modul `.h`/`.cpp` akan terbuka otomatis sebagai *tab*).
 2. Pilih board **ESP32 Dev Module** dan port COM yang sesuai.
-3. Klik **Verify** lalu **Upload**, dan buka **Serial Monitor (`115200 baud`)** untuk melihat log diagnostik I2C Scanner, pembacaan sensor, serta status transaksi API.
+3. Klik **Verify** lalu **Upload**, dan buka **Serial Monitor (`115200 baud`)** untuk melihat log diagnostik `VersionReg` MFRC522, I2C Scanner OLED `0x3C`, pembacaan sensor, serta status transaksi API.
 
 ---
 
 ## Catatan Penyesuaian Perangkat Keras Fisik
 
-- **Polaritas Active Buzzer (`GPIO 25`):** Jika modul Active Buzzer 3-pin berbunyi terus saat diam (tipe *Active-LOW*), ubah `BUZZER_ACTIVE_HIGH` di `config.h` dari `true` menjadi `false`.
-- **Mode I2C PN532 (`0x24`):** Pastikan DIP switch pada modul PN532 sudah diatur ke mode **I2C** sebelum menyalakan daya ESP32.
+- **Buzzer 2-Pin (Aktif vs Pasif) pada `GPIO 32`:** Secara default firmware mengatur `BUZZER_IS_PASSIVE = false` (untuk Active Buzzer 2-pin yang langsung berbunyi saat diberi `3.3 V`). Jika saat diuji buzzer 2-pin hanya terdengar bunyi *klik* pelan (tipe Passive Buzzer), ubah `BUZZER_IS_PASSIVE` di `config.h` menjadi `true` agar firmware membangkitkan nada lewat `tone()`.
+- **Pembacaan e-KTP pada RFID-RC522:** Firmware sudah mengaktifkan `RxGain_max` (`48 dB`) secara otomatis. Karena chip e-KTP memiliki antena tipis dan sensitif jarak, tempelkan e-KTP rata menempel langsung pada area kumparan antena RC522 selama ~0,5 detik hingga buzzer berbunyi.

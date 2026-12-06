@@ -6,8 +6,8 @@
 #include <string.h>
 
 namespace {
-  // Parameter clkDuring & clkAfter diset eksplisit ke 100 kHz agar OLED tidak
-  // menaikkan clock I2C ke 400 kHz yang dapat mengganggu PN532 di jalur bersama.
+  // Parameter clkDuring & clkAfter diset eksplisit ke 100 kHz agar komunikasi
+  // bus I2C ke OLED tetap stabil saat memakai kabel jumper breadboard.
   Adafruit_SSD1306 oled(
       HardwareConfig::OLED_WIDTH,
       HardwareConfig::OLED_HEIGHT,
@@ -43,7 +43,13 @@ namespace {
     if (state.envAlertActive) {
       oled.print(state.muteAlarm ? F("! BAHAYA (MUTE)") : F("! ALARM BAHAYA"));
     } else if (state.mode == DeviceMode::REGISTRASI) {
-      oled.print(F("MODE REGISTRASI"));
+      if (state.registrationTarget == RegistrationTarget::MEMBER) {
+        oled.print(F("REG. ANGGOTA"));
+      } else if (state.registrationTarget == RegistrationTarget::BOOK) {
+        oled.print(F("REG. BUKU"));
+      } else {
+        oled.print(F("MODE REGISTRASI"));
+      }
     } else {
       oled.print(F("MODE TRANSAKSI"));
     }
@@ -64,7 +70,7 @@ namespace {
 
   void drawMainContent(const SystemState& state, uint32_t nowMs) {
     char line1[22] = {0};
-    char line2[22] = {0};
+    char line2[28] = {0};
     char line3[22] = {0};
 
     // Prioritas 1: Pesan umpan balik hasil tap RFID / perintah remote
@@ -86,11 +92,22 @@ namespace {
     else if (state.usingPlaceholderSecrets) {
       copySafe(line1, sizeof(line1), "Atur secrets.h!");
       copySafe(line2, sizeof(line2), "Isi SSID & IP Web");
+      if (!state.rfidReady) {
+        copySafe(line3, sizeof(line3), "Cek Modul RC522!");
+      }
     }
     // Prioritas 4: Mode Registrasi menunggu tap kartu/buku baru
     else if (state.mode == DeviceMode::REGISTRASI) {
-      copySafe(line1, sizeof(line1), "Siap Registrasi UID");
-      copySafe(line2, sizeof(line2), "Tempel e-KTP / Buku");
+      if (state.registrationTarget == RegistrationTarget::MEMBER) {
+        copySafe(line1, sizeof(line1), "Registrasi e-KTP");
+        copySafe(line2, sizeof(line2), "Tempel Kartu e-KTP");
+      } else if (state.registrationTarget == RegistrationTarget::BOOK) {
+        copySafe(line1, sizeof(line1), "Registrasi Buku");
+        copySafe(line2, sizeof(line2), "Tempel Stiker Buku");
+      } else {
+        copySafe(line1, sizeof(line1), "Siap Registrasi UID");
+        copySafe(line2, sizeof(line2), "Tempel e-KTP / Buku");
+      }
     }
     // Prioritas 5: Peringatan lingkungan aktif saat idle
     else if (state.envAlertActive) {
@@ -105,8 +122,8 @@ namespace {
       copySafe(line2, sizeof(line2), state.wifiConnected
                                        ? "Tempel e-KTP / Buku"
                                        : "Mode Offline (Lokal)");
-      if (!state.pn532Ready) {
-        copySafe(line3, sizeof(line3), "Cek Modul PN532!");
+      if (!state.rfidReady) {
+        copySafe(line3, sizeof(line3), "Cek Modul RC522!");
       }
     }
 
@@ -142,7 +159,18 @@ namespace {
 namespace DisplayOled {
 
 bool init() {
-  if (!oled.begin(SSD1306_SWITCHCAPVCC, HardwareConfig::I2C_ADDR_OLED)) {
+  // Pastikan OLED 0x3C benar-benar merespons ACK di bus I2C sebelum inisialisasi
+  // (Adafruit_SSD1306::begin() hanya memeriksa alokasi RAM, bukan keberadaan fisik).
+  Wire.beginTransmission(HardwareConfig::I2C_ADDR_OLED);
+  if (Wire.endTransmission() != 0) {
+    oledInitialized = false;
+    Serial.println(F("[OLED] Perangkat 0x3C tidak merespons di bus I2C (belum terpasang/cek kabel)."));
+    return false;
+  }
+
+  // periphBegin = false agar SSD1306 tidak memanggil Wire.begin() bawaan tanpa argumen
+  // dan tetap menggunakan pin I2C kustom (GPIO 27/14) dari Sensors::initI2CBus().
+  if (!oled.begin(SSD1306_SWITCHCAPVCC, HardwareConfig::I2C_ADDR_OLED, true, false)) {
     oledInitialized = false;
     Serial.println(F("[OLED] Gagal inisialisasi SSD1306 di alamat 0x3C!"));
     return false;

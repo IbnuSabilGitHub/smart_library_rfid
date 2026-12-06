@@ -9,7 +9,7 @@
 //   - secrets.example.h : Template Wi-Fi & API (salin menjadi secrets.h lokal)
 //   - app_types.h/.cpp  : Tipe data enum & struct SystemState bersama
 //   - actuators.h/.cpp  : Kendali Active Buzzer & LED non-blocking (millis)
-//   - sensors.h/.cpp    : Bus I2C 100 kHz, RFID PN532 (UID 4-7B), & DHT11
+//   - sensors.h/.cpp    : Bus SPI RC522 (UID 4-7B), I2C OLED 100 kHz, & DHT11
 //   - display_oled.h/.cpp : Antarmuka layar OLED 0.96" I2C 128x64
 //   - api_client.h/.cpp : Wi-Fi auto-reconnect & HTTP REST Client (X-API-Key)
 // ============================================================================
@@ -27,8 +27,9 @@
 namespace {
   SystemState gState;
 
-  uint32_t lastSyncMs = 0;
-  uint32_t lastDhtMs  = 0;
+  uint32_t lastSyncMs      = 0;
+  uint32_t syncIntervalMs  = TimingConfig::SYNC_INTERVAL_MS;
+  uint32_t lastDhtMs       = 0;
 
   void clearBorrowSession() {
     gState.hasActiveSession     = false;
@@ -48,12 +49,17 @@ namespace {
     gState.sessionStartedAtMs = nowMs;
   }
 
-  // 1. Sinkronisasi mode, ambang batas, status mute, & perintah /test (tiap 2 dtk)
+  // 1. Sinkronisasi mode, ambang batas, status mute, & perintah /test (tiap 2 dtk; backoff 10 dtk bila gagal)
   void processRemoteSync(uint32_t nowMs) {
     if (!gState.wifiConnected) {
+      syncIntervalMs = TimingConfig::SYNC_INTERVAL_MS;
       return;
     }
-    if (nowMs - lastSyncMs < TimingConfig::SYNC_INTERVAL_MS) {
+    // Tunda sync saat sesi pinjam 15 dtk aktif agar polling tap buku tetap responsif
+    if (gState.hasActiveSession) {
+      return;
+    }
+    if (lastSyncMs != 0 && (nowMs - lastSyncMs < syncIntervalMs)) {
       return;
     }
     lastSyncMs = nowMs;
@@ -61,18 +67,21 @@ namespace {
     SyncPayload sync{};
     if (!ApiClient::fetchSyncState(sync)) {
       gState.serverReachable = false;
+      syncIntervalMs         = TimingConfig::SYNC_BACKOFF_MS;
       return;
     }
 
     gState.serverReachable = true;
+    syncIntervalMs         = TimingConfig::SYNC_INTERVAL_MS;
 
     // Bila berpindah ke Mode Registrasi saat ada sesi pinjam aktif, batalkan sesi
     if (gState.mode != sync.mode && sync.mode == DeviceMode::REGISTRASI && gState.hasActiveSession) {
       clearBorrowSession();
     }
 
-    gState.mode              = sync.mode;
-    gState.muteAlarm         = sync.muteAlarm;
+    gState.mode               = sync.mode;
+    gState.registrationTarget = sync.registrationTarget;
+    gState.muteAlarm          = sync.muteAlarm;
     gState.humidityThreshold = sync.humidityThreshold;
     gState.tempThreshold     = sync.tempThreshold;
 
@@ -117,7 +126,7 @@ namespace {
                   gState.humidityThreshold,
                   gState.envAlertActive ? (gState.muteAlarm ? "BAHAYA (MUTED)" : "BAHAYA!") : "NORMAL");
 
-    if (gState.wifiConnected) {
+    if (gState.wifiConnected && gState.serverReachable) {
       const TelemetryResult res = ApiClient::postTelemetry(gState.temperature, gState.humidity);
       if (res.httpOk) {
         gState.serverReachable = true;
@@ -125,6 +134,7 @@ namespace {
         gState.muteAlarm       = res.muteAlarm;
       } else {
         gState.serverReachable = false;
+        syncIntervalMs         = TimingConfig::SYNC_BACKOFF_MS;
       }
     }
   }
@@ -144,14 +154,22 @@ namespace {
     }
   }
 
-  // 4. Pemindaian kartu e-KTP / tag buku RFID PN532 & eksekusi transaksi
+  // 4. Pemindaian kartu e-KTP / tag buku RFID-RC522 & eksekusi transaksi
   void processRfidTransaction(uint32_t nowMs) {
-    char scannedUid[24] = {0};
-    if (!Sensors::pollRfidUid(nowMs, scannedUid, sizeof(scannedUid))) {
+    RfidTagInfo scannedTag{};
+    const bool hasNewUid = Sensors::pollRfidTag(nowMs, scannedTag);
+    gState.rfidReady = Sensors::isRfidReady();
+    if (!hasNewUid) {
       return;
     }
 
-    Serial.printf("[RFID] UID Terbaca: %s\n", scannedUid);
+    Serial.printf(
+        "[RFID] UID=%s | Len=%uB | SAK=0x%02X | Tipe=%s\n",
+        scannedTag.uidHex,
+        scannedTag.uidLength,
+        scannedTag.sak,
+        scannedTag.tagType
+    );
 
     // Bila Wi-Fi sedang putus, tolak transaksi sirkulasi dengan umpan balik jelas
     if (!gState.wifiConnected) {
@@ -163,7 +181,7 @@ namespace {
     }
 
     const char* currentSessionUid = gState.hasActiveSession ? gState.activeMemberUid : nullptr;
-    const ScanResult scan = ApiClient::postRfidScan(scannedUid, currentSessionUid);
+    const ScanResult scan = ApiClient::postRfidScan(scannedTag, currentSessionUid);
     const uint32_t afterHttpMs = millis();
 
     gState.serverReachable = scan.httpOk;
@@ -203,12 +221,12 @@ void setup() {
   // 1. Siapkan aktuator (Buzzer & LED) ke posisi aman
   Actuators::init();
 
-  // 2. Siapkan bus I2C 100 kHz, layar OLED 0x3C, PN532 0x24, dan sensor DHT11
+  // 2. Siapkan bus I2C 100 kHz (OLED 0x3C), RFID-RC522 (SPI), dan sensor DHT11
   Sensors::initI2CBus();
   gState.oledReady = DisplayOled::init();
   DisplayOled::showBootScreen("Inisialisasi Sensor...");
 
-  gState.pn532Ready = Sensors::initRfid();
+  gState.rfidReady = Sensors::initRfid();
   Sensors::initDht();
 
   // 3. Hubungkan ke Wi-Fi 2.4 GHz (Hotspot)

@@ -18,6 +18,7 @@ namespace {
   uint8_t         activeSeqCount   = 0;
   uint8_t         activeSeqIndex   = 0;
   uint32_t        seqStepStartMs   = 0;
+  bool            buzzerIsOn       = false;
 
   // State alarm berkala lingkungan (bunyi 200 ms setiap 1500 ms saat bahaya & tidak mute)
   constexpr uint32_t ENV_BEEP_PERIOD_MS = 1500UL;
@@ -27,7 +28,22 @@ namespace {
   LedPattern transientLedPattern   = LedPattern::OFF;
   uint32_t   transientLedUntilMs   = 0;
 
-  void writeBuzzerPin(bool turnOn) {
+  void writeBuzzerPin(bool turnOn, bool force = false) {
+    if (!force && turnOn == buzzerIsOn) {
+      return;
+    }
+    buzzerIsOn = turnOn;
+
+    if (HardwareConfig::BUZZER_IS_PASSIVE) {
+      if (turnOn) {
+        tone(Pins::BUZZER, HardwareConfig::BUZZER_TONE_HZ);
+      } else {
+        noTone(Pins::BUZZER);
+        digitalWrite(Pins::BUZZER, LOW);
+      }
+      return;
+    }
+
     const uint8_t level = (turnOn == HardwareConfig::BUZZER_ACTIVE_HIGH) ? HIGH : LOW;
     digitalWrite(Pins::BUZZER, level);
   }
@@ -139,9 +155,9 @@ namespace Actuators {
 
 void init() {
   // Set level mati terlebih dahulu sebelum mengaktifkan OUTPUT agar tidak glitch saat boot
-  writeBuzzerPin(false);
+  writeBuzzerPin(false, true);
   pinMode(Pins::BUZZER, OUTPUT);
-  writeBuzzerPin(false);
+  writeBuzzerPin(false, true);
 
   pinMode(Pins::LED_GREEN, OUTPUT);
   pinMode(Pins::LED_RED, OUTPUT);

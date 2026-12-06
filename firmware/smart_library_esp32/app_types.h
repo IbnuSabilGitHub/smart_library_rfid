@@ -13,6 +13,12 @@ enum class DeviceMode : uint8_t {
   REGISTRASI = 1
 };
 
+enum class RegistrationTarget : uint8_t {
+  NONE = 0,
+  MEMBER,
+  BOOK
+};
+
 enum class BuzzerPattern : uint8_t {
   NONE = 0,
   SHORT_1,      // 1x pendek: tap e-KTP valid / registrasi UID / batal sesi
@@ -40,10 +46,19 @@ enum class ScanAction : uint8_t {
   SESSION_CANCELLED
 };
 
+// Metadata fisik kartu/tag yang terbaca dari modul RFID-RC522 (UID + SAK)
+struct RfidTagInfo {
+  char    uidHex[24];
+  uint8_t uidLength;
+  uint8_t sak;
+  char    tagType[12];  // "EKTP", "STICKER", atau "UNKNOWN"
+};
+
 // Hasil sinkronisasi berkala dari GET /api/device/sync
 struct SyncPayload {
-  DeviceMode mode;
-  bool       muteAlarm;
+  DeviceMode         mode;
+  RegistrationTarget registrationTarget;
+  bool               muteAlarm;
   bool       testBuzzer;
   float      humidityThreshold;
   float      tempThreshold;
@@ -73,7 +88,7 @@ struct TelemetryResult {
 // State terpusat perangkat ESP32 yang dibaca oleh modul UI, sensor, dan jaringan
 struct SystemState {
   // Status perangkat keras
-  bool  pn532Ready       = false;
+  bool  rfidReady        = false;
   bool  oledReady        = false;
   bool  dhtValid         = false;
   bool  wifiConnected    = false;
@@ -85,8 +100,9 @@ struct SystemState {
   float humidity         = NAN;
 
   // Konfigurasi & status alarm (tersinkron dengan server + evaluasi lokal)
-  DeviceMode mode              = DeviceMode::TRANSAKSI;
-  float      humidityThreshold = ThresholdDefaults::HUMIDITY_MAX;
+  DeviceMode         mode               = DeviceMode::TRANSAKSI;
+  RegistrationTarget registrationTarget = RegistrationTarget::NONE;
+  float              humidityThreshold  = ThresholdDefaults::HUMIDITY_MAX;
   float      tempThreshold     = ThresholdDefaults::TEMP_MAX;
   bool       envAlertActive    = false;
   bool       muteAlarm         = false;
@@ -107,5 +123,6 @@ struct SystemState {
 // Helper konversi string dari JSON API ke enum internal
 BuzzerPattern parseBuzzerPattern(const char* raw);
 LedPattern    parseLedPattern(const char* raw);
-ScanAction    parseScanAction(const char* raw);
-DeviceMode    parseDeviceMode(const char* raw);
+ScanAction         parseScanAction(const char* raw);
+DeviceMode         parseDeviceMode(const char* raw);
+RegistrationTarget parseRegistrationTarget(const char* raw);

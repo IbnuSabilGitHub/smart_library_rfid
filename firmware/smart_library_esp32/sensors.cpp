@@ -1,18 +1,20 @@
 #include "sensors.h"
 
 #include <Wire.h>
-#include <Adafruit_PN532.h>
+#include <SPI.h>
+#include <MFRC522.h>
 #include <DHT.h>
 #include <string.h>
 
 namespace {
-  // Pointer digunakan agar konstruktor tidak memanggil pinMode(-1) sebelum setup()
-  Adafruit_PN532* nfcReader = nullptr;
-  DHT             dhtSensor(Pins::DHT_DATA, DHT11);
+  // Pointer digunakan agar objek MFRC522 dibuat setelah SPI.begin() di setup()
+  MFRC522* rfidReader = nullptr;
+  DHT      dhtSensor(Pins::DHT_DATA, DHT11);
 
   bool     rfidInitialized     = false;
   uint32_t lastRfidPollMs      = 0;
   uint32_t lastRfidRetryInitMs = 0;
+  uint32_t lastRfidHealthMs    = 0;
 
   // State proteksi kartu menempel & debounce tap ganda (3 detik)
   char     lastSightingUid[24] = {0};
@@ -43,16 +45,15 @@ void initI2CBus() {
   delay(50);
 
   Serial.println(F("--------------------------------------------------"));
-  Serial.println(F("[I2C] Memindai perangkat pada GPIO 21 (SDA) / 22 (SCL) @ 100 kHz..."));
+  Serial.printf("[I2C] Memindai perangkat pada GPIO %u (SDA) / %u (SCL) @ 100 kHz...\n",
+                Pins::I2C_SDA, Pins::I2C_SCL);
 
   uint8_t foundCount = 0;
   for (uint8_t addr = 0x08; addr < 0x78; addr++) {
     if (probeI2CAddress(addr)) {
       foundCount++;
       Serial.printf("[I2C] Terdeteksi alamat 0x%02X", addr);
-      if (addr == HardwareConfig::I2C_ADDR_PN532) {
-        Serial.print(F(" -> PN532 NFC/RFID"));
-      } else if (addr == HardwareConfig::I2C_ADDR_OLED) {
+      if (addr == HardwareConfig::I2C_ADDR_OLED) {
         Serial.print(F(" -> OLED 0.96\" SSD1306"));
       }
       Serial.println();
@@ -66,36 +67,33 @@ void initI2CBus() {
 }
 
 bool initRfid() {
-  if (nfcReader == nullptr) {
-    // Mode I2C 2-kabel (tanpa pin IRQ & RESET tambahan sesuai skema rangkaian)
-    nfcReader = new Adafruit_PN532(static_cast<uint8_t>(-1), static_cast<uint8_t>(-1), &Wire);
+  SPI.begin(Pins::SPI_SCK, Pins::SPI_MISO, Pins::SPI_MOSI, Pins::RFID_SS);
+
+  if (rfidReader == nullptr) {
+    rfidReader = new MFRC522(Pins::RFID_SS, Pins::RFID_RST);
   }
 
-  if (!nfcReader->begin()) {
+  rfidReader->PCD_Init();
+  delay(10);
+
+  const byte version = rfidReader->PCD_ReadRegister(MFRC522::VersionReg);
+  if (version == 0x00 || version == 0xFF) {
     rfidInitialized = false;
-    Serial.println(F("[RFID] Gagal inisialisasi bus I2C PN532."));
+    Serial.printf("[RFID] RC522 tidak terdeteksi (VersionReg=0x%02X)! Cek kabel SPI (SDA=23, SCK=19, MOSI=18, MISO=5, RST=4) & daya 3.3V.\n",
+                  version);
     return false;
   }
 
-  const uint32_t versionData = nfcReader->getFirmwareVersion();
-  if (versionData == 0) {
-    rfidInitialized = false;
-    Serial.println(F("[RFID] PN532 tidak merespons! Pastikan DIP switch pada mode I2C (0x24)."));
-    return false;
-  }
-
-  // Cetak identitas chip & versi firmware PN532 untuk bukti diagnostik
-  Serial.printf("[RFID] Chip PN5%02X terdeteksi (Firmware v%u.%u)\n",
-                static_cast<unsigned>((versionData >> 24) & 0xFF),
-                static_cast<unsigned>((versionData >> 16) & 0xFF),
-                static_cast<unsigned>((versionData >> 8) & 0xFF));
-
-  nfcReader->SAMConfig();
-  // Batasi jumlah retry aktivasi RF agar pembacaan selesai ~30-40 ms tanpa memblokir loop()
-  nfcReader->setPassiveActivationRetries(HardwareConfig::PN532_MAX_RETRIES);
+  // Maksimalkan gain penerima RC522 agar pembacaan UID e-KTP lebih stabil
+  rfidReader->PCD_SetAntennaGain(MFRC522::RxGain_max);
+  Serial.printf("[RFID] Modul MFRC522 terdeteksi (VersionReg=0x%02X, Gain=MAX 48dB)\n", version);
 
   rfidInitialized = true;
   return true;
+}
+
+bool isRfidReady() {
+  return rfidInitialized;
 }
 
 void initDht() {
@@ -103,18 +101,44 @@ void initDht() {
   Serial.printf("[DHT11] Sensor diinisialisasi pada GPIO %u.\n", Pins::DHT_DATA);
 }
 
-bool pollRfidUid(uint32_t nowMs, char* outUidHex, size_t outSize) {
-  if (outUidHex == nullptr || outSize < 16) {
-    return false;
+// Mengklasifikasikan jenis tag RFID secara ketat berdasarkan SAK & panjang UID:
+// - e-KTP Indonesia: ISO 14443-4 (bit 0x20 aktif) dan UID 7 byte -> "EKTP"
+// - Stiker buku perpustakaan: NTAG/Ultralight (SAK 0x00) dan UID 7 byte -> "STICKER"
+// - Kartu akses / MIFARE Classic 4-byte / tag lain di luar standar -> "UNKNOWN"
+static const char* classifyTagType(uint8_t sak, uint8_t uidLength) {
+  if ((sak & 0x20U) != 0 && uidLength == 7U) {
+    return "EKTP";
   }
+  if (sak == 0x00U && uidLength == 7U) {
+    return "STICKER";
+  }
+  return "UNKNOWN";
+}
 
-  // Bila PN532 sempat gagal saat boot, coba inisialisasi ulang tiap 5 detik
+bool pollRfidTag(uint32_t nowMs, RfidTagInfo& outTag) {
+  memset(&outTag, 0, sizeof(outTag));
+
+  // Bila RC522 sempat gagal saat boot/runtime, coba inisialisasi ulang tiap 5 detik
   if (!rfidInitialized) {
     if (nowMs - lastRfidRetryInitMs >= 5000UL) {
       lastRfidRetryInitMs = nowMs;
-      initRfid();
+      if (initRfid()) {
+        lastRfidHealthMs = nowMs;
+      }
     }
     return false;
+  }
+
+  // Cek kesehatan koneksi SPI RC522 secara berkala agar kabel longgar terdeteksi
+  if (nowMs - lastRfidHealthMs >= TimingConfig::RFID_HEALTH_CHECK_MS) {
+    lastRfidHealthMs = nowMs;
+    const byte version = rfidReader->PCD_ReadRegister(MFRC522::VersionReg);
+    if (version == 0x00 || version == 0xFF) {
+      Serial.printf("[RFID] Koneksi RC522 terputus (VersionReg=0x%02X)! Menjadwalkan re-init.\n", version);
+      rfidInitialized     = false;
+      lastRfidRetryInitMs = nowMs;
+      return false;
+    }
   }
 
   if (nowMs - lastRfidPollMs < TimingConfig::RFID_POLL_INTERVAL_MS) {
@@ -122,24 +146,28 @@ bool pollRfidUid(uint32_t nowMs, char* outUidHex, size_t outSize) {
   }
   lastRfidPollMs = nowMs;
 
-  uint8_t rawUid[10] = {0};
-  uint8_t uidLength  = 0;
+  if (!rfidReader->PICC_IsNewCardPresent()) {
+    return false;
+  }
 
-  const bool detected = nfcReader->readPassiveTargetID(
-      PN532_MIFARE_ISO14443A,
-      rawUid,
-      &uidLength,
-      TimingConfig::RFID_READ_TIMEOUT_MS);
+  if (!rfidReader->PICC_ReadCardSerial()) {
+    return false;
+  }
 
-  // Pastikan kecepatan I2C tetap terjaga di 100 kHz
-  Wire.setClock(HardwareConfig::I2C_CLOCK_HZ);
-
-  if (!detected || uidLength < 4 || uidLength > 10) {
+  const uint8_t uidLength = rfidReader->uid.size;
+  const uint8_t sakByte   = rfidReader->uid.sak;
+  if (uidLength < 4 || uidLength > 10) {
+    rfidReader->PICC_HaltA();
+    rfidReader->PCD_StopCrypto1();
     return false;
   }
 
   char candidateUid[24] = {0};
-  formatUidHex(rawUid, uidLength, candidateUid, sizeof(candidateUid));
+  formatUidHex(rfidReader->uid.uidByte, uidLength, candidateUid, sizeof(candidateUid));
+
+  // Hentikan sesi kartu aktif agar komunikasi RF siap untuk pembacaan berikutnya
+  rfidReader->PICC_HaltA();
+  rfidReader->PCD_StopCrypto1();
 
   // 1. Cegah pembacaan berulang selama kartu/buku yang sama masih menempel di atas reader
   const bool stillHoldingSameCard =
@@ -167,8 +195,12 @@ bool pollRfidUid(uint32_t nowMs, char* outUidHex, size_t outSize) {
   lastAcceptedUid[sizeof(lastAcceptedUid) - 1] = '\0';
   lastAcceptedMs = nowMs;
 
-  strncpy(outUidHex, candidateUid, outSize - 1);
-  outUidHex[outSize - 1] = '\0';
+  strncpy(outTag.uidHex, candidateUid, sizeof(outTag.uidHex) - 1);
+  outTag.uidHex[sizeof(outTag.uidHex) - 1] = '\0';
+  outTag.uidLength = uidLength;
+  outTag.sak       = sakByte;
+  strncpy(outTag.tagType, classifyTagType(sakByte, uidLength), sizeof(outTag.tagType) - 1);
+  outTag.tagType[sizeof(outTag.tagType) - 1] = '\0';
   return true;
 }
 
