@@ -143,7 +143,7 @@ export function DashboardProvider({
         toast.add({
           type: "error",
           title: "Koneksi gagal",
-          description: "Tidak dapat menghubungi server Next.js.",
+          description: "Tidak dapat terhubung ke server. Periksa koneksi jaringan Anda.",
         })
         return false
       } finally {

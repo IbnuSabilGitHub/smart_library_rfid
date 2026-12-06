@@ -12,8 +12,10 @@ import {
 } from "@phosphor-icons/react"
 
 import { AppSidebar } from "@/components/dashboard/app-sidebar"
-import { DashboardProvider, useDashboard } from "@/components/dashboard/dashboard-provider"
-import { formatTimeWita } from "@/components/dashboard/formatters"
+import {
+  DashboardProvider,
+  useDashboard,
+} from "@/components/dashboard/dashboard-provider"
 import { ThemeToggle } from "@/components/dashboard/theme-toggle"
 import {
   Alert,
@@ -35,24 +37,34 @@ import type { DashboardSnapshot } from "@/lib/types"
 
 const PAGE_TITLES: Record<string, { title: string; description: string }> = {
   "/": {
-    title: "Ringkasan",
-    description: "Kondisi ruang koleksi, status perangkat, dan aktivitas terkini",
-  },
-  "/perangkat": {
-    title: "Perangkat & Alarm",
-    description: "Pratinjau OLED ESP32, kendali buzzer, mode RFID, dan ambang batas",
+    title: "Beranda",
+    description:
+      "Ringkasan peminjaman, kondisi ruang buku, dan aktivitas terbaru",
   },
   "/sirkulasi": {
-    title: "Sirkulasi",
-    description: "Riwayat peminjaman, pengembalian, dan simulasi keterlambatan",
+    title: "Peminjaman",
+    description:
+      "Pantau buku yang sedang dipinjam, perpanjang, atau catat pengembalian",
   },
   "/anggota": {
-    title: "Anggota e-KTP",
-    description: "Pemetaan UID e-KTP mahasiswa dan pemantauan kuota pinjam",
+    title: "Anggota",
+    description:
+      "Daftarkan e-KTP mahasiswa dan kelola daftar anggota perpustakaan",
   },
   "/buku": {
     title: "Koleksi Buku",
-    description: "Pendaftaran tag RFID buku dan status ketersediaan rak",
+    description:
+      "Daftarkan buku baru, atur lokasi rak, dan cek ketersediaan koleksi",
+  },
+  "/pengaturan": {
+    title: "Pengaturan",
+    description:
+      "Atur lama peminjaman, batas buku per anggota, dan batas aman ruang buku",
+  },
+  "/teknis": {
+    title: "Diagnostik & Uji Alat",
+    description:
+      "Panel teknis untuk layar OLED, uji buzzer, simulasi terlambat, Telegram, dan log sensor",
   },
 }
 
@@ -68,9 +80,32 @@ function DashboardShellContent({ children }: { children: React.ReactNode }) {
     const nextMute = !device.mute_alarm
     await sendDeviceControl(
       { mute_alarm: nextMute },
-      nextMute ? "Buzzer alarm disenyapkan" : "Buzzer alarm diaktifkan kembali"
+      nextMute ? "Suara alarm disenyapkan" : "Suara alarm diaktifkan kembali"
     )
   }
+
+  const tempHigh =
+    kpi.latest_temperature !== null &&
+    kpi.latest_temperature >= device.temp_threshold
+  const humHigh =
+    kpi.latest_humidity !== null &&
+    kpi.latest_humidity >= device.humidity_threshold
+
+  const alertTitle =
+    tempHigh && humHigh
+      ? "Suhu dan kelembapan ruang buku melewati batas aman"
+      : tempHigh
+        ? "Suhu ruang buku terlalu tinggi"
+        : humHigh
+          ? "Kelembapan ruang buku terlalu tinggi"
+          : "Kondisi ruang buku melewati batas aman"
+
+  const scanPillLabel =
+    device.registration_target === "MEMBER"
+      ? `Memindai e-KTP (${device.mode_remaining_seconds} dtk)`
+      : device.registration_target === "BOOK"
+        ? `Memindai Buku (${device.mode_remaining_seconds} dtk)`
+        : `Mode Pindai (${device.mode_remaining_seconds} dtk)`
 
   return (
     <>
@@ -98,22 +133,21 @@ function DashboardShellContent({ children }: { children: React.ReactNode }) {
                 <WifiSlashIcon data-icon="inline-start" />
               )}
               <span className="hidden sm:inline">
-                {device.online ? "ESP32 Online" : "ESP32 Offline"}
+                {device.online ? "Alat Siap" : "Alat Terputus"}
               </span>
               <span className="sm:hidden">
-                {device.online ? "Online" : "Offline"}
+                {device.online ? "Siap" : "Terputus"}
               </span>
             </Badge>
 
             {device.mode === "REGISTRASI" ? (
-              <Badge variant="secondary" className="hidden tabular-nums sm:inline-flex">
-                Registrasi ({device.mode_remaining_seconds} dtk)
+              <Badge
+                variant="secondary"
+                className="hidden tabular-nums sm:inline-flex"
+              >
+                {scanPillLabel}
               </Badge>
             ) : null}
-
-            <span className="hidden text-xs text-muted-foreground tabular-nums xl:inline">
-              Sinkron {formatTimeWita(snapshot.generated_at)} WITA
-            </span>
 
             <Button
               type="button"
@@ -135,22 +169,21 @@ function DashboardShellContent({ children }: { children: React.ReactNode }) {
           {device.env_alert_active ? (
             <Alert
               variant="destructive"
-              className="has-data-[slot=alert-action]:pr-4 sm:has-data-[slot=alert-action]:pr-48"
+              className="has-data-[slot=alert-action]:pr-4 sm:has-data-[slot=alert-action]:pr-52"
             >
               <WarningIcon />
-              <AlertTitle>
-                Peringatan kondisi ruang koleksi melewati ambang batas
-              </AlertTitle>
+              <AlertTitle>{alertTitle}</AlertTitle>
               <AlertDescription>
-                Pembacaan terakhir: suhu{" "}
+                Suhu saat ini{" "}
                 {kpi.latest_temperature !== null
                   ? `${kpi.latest_temperature.toFixed(1)} °C`
                   : "—"}{" "}
                 (batas {device.temp_threshold.toFixed(0)} °C) dan kelembapan{" "}
                 {kpi.latest_humidity !== null
-                  ? `${kpi.latest_humidity.toFixed(1)}% RH`
+                  ? `${kpi.latest_humidity.toFixed(1)}%`
                   : "—"}{" "}
-                (batas {device.humidity_threshold.toFixed(0)}% RH).
+                (batas {device.humidity_threshold.toFixed(0)}%). Periksa
+                pendingin atau sirkulasi udara ruangan.
               </AlertDescription>
               <AlertAction className="static col-start-2 mt-2 justify-self-start sm:absolute sm:top-3 sm:right-3 sm:mt-0">
                 <Button
@@ -167,7 +200,9 @@ function DashboardShellContent({ children }: { children: React.ReactNode }) {
                   ) : (
                     <SpeakerSlashIcon data-icon="inline-start" />
                   )}
-                  {device.mute_alarm ? "Bunyikan buzzer" : "Senyapkan buzzer"}
+                  {device.mute_alarm
+                    ? "Aktifkan suara alarm"
+                    : "Senyapkan suara alarm"}
                 </Button>
               </AlertAction>
             </Alert>

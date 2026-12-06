@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import {
+  CheckCircleIcon,
   MagnifyingGlassIcon,
   PlusIcon,
   TrashIcon,
@@ -26,7 +27,6 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Card,
-  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -41,7 +41,6 @@ import {
 } from "@/components/ui/empty"
 import {
   Field,
-  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -62,7 +61,10 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { toast } from "@/components/ui/toast"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { MemberRecord } from "@/lib/types"
+
+type MemberFilter = "SEMUA" | "MEMINJAM" | "PENUH"
 
 export function MembersView() {
   const { snapshot, refreshNow, subscribeRegScan } = useDashboard()
@@ -78,6 +80,7 @@ export function MembersView() {
   const [memberNim, setMemberNim] = React.useState("")
   const [memberError, setMemberError] = React.useState<string | null>(null)
   const [savingMember, setSavingMember] = React.useState(false)
+  const [memberFilter, setMemberFilter] = React.useState<MemberFilter>("SEMUA")
   const [memberSearch, setMemberSearch] = React.useState("")
   const [deletingId, setDeletingId] = React.useState<number | null>(null)
 
@@ -88,29 +91,28 @@ export function MembersView() {
       }
 
       if (scan.tagType && scan.tagType !== "EKTP") {
-        const sakInfo = scan.sak ? ` (SAK ${scan.sak})` : ""
         const msg =
           scan.tagType === "STICKER"
-            ? `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai Stiker Buku${sakInfo}, bukan kartu e-KTP. Daftarkan melalui menu Manajemen Buku.`
-            : `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai kartu/tag non-standar${sakInfo}, bukan e-KTP 7-byte (SAK 0x20).`
+            ? "Yang dipindai adalah stiker buku, bukan e-KTP. Tempelkan kartu e-KTP mahasiswa atau buka menu Koleksi Buku."
+            : "Kartu tidak dikenali sebagai e-KTP. Gunakan kartu e-KTP yang valid."
         setMemberError(msg)
         toast.add({
           type: "error",
           title:
             scan.tagType === "STICKER"
-              ? "Jenis tag tidak cocok (Stiker Buku)"
-              : "Tag non-standar ditolak",
+              ? "Yang dipindai adalah stiker buku"
+              : "Kartu tidak dikenali",
           description: msg,
         })
         return
       }
 
       if (scan.action === "DENIED") {
-        const msg = `UID ${formatUidSpaced(scan.uid)} sudah terdaftar (${scan.oledDetail ?? "data sudah ada"}). Gunakan kartu e-KTP yang belum terdaftar.`
+        const msg = `Kartu e-KTP ini sudah terdaftar (${scan.oledDetail ?? "data sudah ada"}). Gunakan kartu e-KTP yang belum terdaftar.`
         setMemberError(msg)
         toast.add({
           type: "error",
-          title: "UID sudah terdaftar",
+          title: "Kartu e-KTP sudah terdaftar",
           description: msg,
         })
         return
@@ -119,8 +121,9 @@ export function MembersView() {
       setMemberError(null)
       toast.add({
         type: "info",
-        title: "UID e-KTP tertangkap dari RFID-RC522",
-        description: `${formatUidSpaced(scan.uid)} otomatis dimasukkan ke formulir anggota.`,
+        title: "Kartu e-KTP terbaca",
+        description:
+          "Silakan isi nama dan NIM mahasiswa lalu klik Simpan anggota.",
       })
     })
   }, [subscribeRegScan])
@@ -160,7 +163,9 @@ export function MembersView() {
       setMemberNim("")
       await refreshNow(false)
     } catch {
-      setMemberError("Tidak dapat menghubungi server Next.js.")
+      setMemberError(
+        "Tidak dapat terhubung ke server. Coba lagi sebentar lagi."
+      )
     } finally {
       setSavingMember(false)
     }
@@ -194,7 +199,8 @@ export function MembersView() {
       toast.add({
         type: "error",
         title: "Koneksi gagal",
-        description: "Tidak dapat menghubungi server Next.js.",
+        description:
+          "Tidak dapat terhubung ke server. Coba lagi sebentar lagi.",
       })
     } finally {
       setDeletingId(null)
@@ -203,6 +209,12 @@ export function MembersView() {
 
   const normalizedSearch = memberSearch.trim().toLowerCase()
   const filteredMembers = members.filter((m) => {
+    if (memberFilter === "MEMINJAM" && m.active_loan_count === 0) {
+      return false
+    }
+    if (memberFilter === "PENUH" && m.active_loan_count < maxActiveLoans) {
+      return false
+    }
     if (!normalizedSearch) {
       return true
     }
@@ -220,41 +232,46 @@ export function MembersView() {
         expectedTagType="EKTP"
       />
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
         <Card className="lg:col-span-5 xl:col-span-4">
           <CardHeader>
-            <CardTitle>Tambah anggota e-KTP</CardTitle>
+            <CardTitle>Langkah 2: Isi data anggota</CardTitle>
             <CardDescription>
-              Memetakan UID serial fisik e-KTP ke identitas mahasiswa tanpa
-              menyimpan data kependudukan terenkripsi.
+              Lengkapi nama dan NIM setelah e-KTP berhasil dipindai.
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex-1">
+          <CardContent>
             <form
               onSubmit={handleCreateMember}
-              className="flex h-full flex-col justify-between gap-4"
+              className="flex flex-col gap-5"
             >
               <FieldGroup className="gap-4">
                 <Field data-invalid={Boolean(memberError)}>
-                  <FieldLabel htmlFor="member-uid-input">UID e-KTP</FieldLabel>
-                  <Input
-                    id="member-uid-input"
-                    placeholder="Wajib scan e-KTP pada RFID-RC522"
-                    className="cursor-not-allowed bg-muted/40 font-mono uppercase placeholder:normal-case"
-                    value={memberUid}
-                    readOnly
-                    aria-invalid={Boolean(memberError)}
-                    required
-                  />
-                  <FieldDescription>
-                    Terisi otomatis setelah scan e-KTP pada Mode Registrasi
-                    e-KTP (input manual dinonaktifkan).
-                  </FieldDescription>
+                  <FieldLabel>Kartu e-KTP</FieldLabel>
+                  {memberUid ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/5 px-3 py-2.5">
+                      <span className="flex items-center gap-2 text-sm font-medium">
+                        <CheckCircleIcon
+                          weight="duotone"
+                          className="size-4 text-primary"
+                        />
+                        Kartu e-KTP siap didaftarkan
+                      </span>
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {formatUidSpaced(memberUid)}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-dashed border-border bg-muted/25 px-3 py-2.5 text-xs text-muted-foreground">
+                      Belum ada kartu dipindai. Klik Mulai pindai e-KTP di
+                      bagian atas.
+                    </div>
+                  )}
                 </Field>
 
                 <Field data-invalid={Boolean(memberError)}>
                   <FieldLabel htmlFor="member-name-input">
-                    Nama mahasiswa
+                    Nama lengkap mahasiswa
                   </FieldLabel>
                   <Input
                     id="member-name-input"
@@ -299,32 +316,56 @@ export function MembersView() {
           <CardHeader>
             <CardTitle>Daftar anggota ({members.length})</CardTitle>
             <CardDescription>
-              Batas kuota aktif maksimal {maxActiveLoans} buku per mahasiswa
+              Setiap anggota dapat meminjam hingga {maxActiveLoans} buku
+              sekaligus.
             </CardDescription>
-            <CardAction>
-              <InputGroup className="w-48 sm:w-56">
+          </CardHeader>
+          <CardContent className="gap-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <ToggleGroup
+                variant="outline"
+                spacing={0}
+                value={[memberFilter]}
+                onValueChange={(next) => {
+                  const picked = next[0] as MemberFilter | undefined
+                  if (picked) {
+                    setMemberFilter(picked)
+                  }
+                }}
+              >
+                <ToggleGroupItem value="SEMUA">Semua</ToggleGroupItem>
+                <ToggleGroupItem value="MEMINJAM">Meminjam</ToggleGroupItem>
+                <ToggleGroupItem value="PENUH">Kuota penuh</ToggleGroupItem>
+              </ToggleGroup>
+
+              <InputGroup className="sm:w-72">
                 <InputGroupAddon>
                   <MagnifyingGlassIcon />
                 </InputGroupAddon>
                 <InputGroupInput
                   type="search"
-                  placeholder="Cari nama, NIM, UID..."
+                  placeholder="Cari nama, NIM, atau kode..."
                   value={memberSearch}
                   onChange={(e) => setMemberSearch(e.target.value)}
                 />
               </InputGroup>
-            </CardAction>
-          </CardHeader>
-          <CardContent>
+            </div>
+
             {filteredMembers.length === 0 ? (
               <Empty className="min-h-56 border border-dashed">
                 <EmptyHeader>
                   <EmptyMedia variant="icon">
                     <UsersIcon />
                   </EmptyMedia>
-                  <EmptyTitle>Belum ada anggota terdaftar</EmptyTitle>
+                  <EmptyTitle>
+                    {members.length === 0
+                      ? "Belum ada anggota terdaftar"
+                      : "Tidak ada anggota yang cocok"}
+                  </EmptyTitle>
                   <EmptyDescription>
-                    Tambahkan data mahasiswa melalui formulir di samping.
+                    {members.length === 0
+                      ? "Pindai kartu e-KTP mahasiswa lalu isi formulir di samping."
+                      : "Coba ubah filter atau kata kunci pencarian Anda."}
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
@@ -332,9 +373,9 @@ export function MembersView() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Mahasiswa</TableHead>
-                    <TableHead>UID e-KTP</TableHead>
-                    <TableHead>Kuota</TableHead>
+                    <TableHead>Anggota</TableHead>
+                    <TableHead>Kartu</TableHead>
+                    <TableHead>Pinjaman</TableHead>
                     <TableHead className="text-right">Hapus</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -352,8 +393,13 @@ export function MembersView() {
                             </span>
                           </div>
                         </TableCell>
-                        <TableCell className="font-mono text-xs">
-                          {formatUidSpaced(member.uid_ktp)}
+                        <TableCell>
+                          <div className="flex flex-col items-start gap-0.5">
+                            <Badge variant="outline">e-KTP aktif</Badge>
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {formatUidSpaced(member.uid_ktp)}
+                            </span>
+                          </div>
                         </TableCell>
                         <TableCell>
                           <Badge
@@ -365,7 +411,7 @@ export function MembersView() {
                                   : "secondary"
                             }
                           >
-                            {member.active_loan_count}/{maxActiveLoans} aktif
+                            {member.active_loan_count}/{maxActiveLoans} buku
                           </Badge>
                         </TableCell>
                         <TableCell className="text-right">

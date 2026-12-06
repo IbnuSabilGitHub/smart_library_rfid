@@ -1,7 +1,7 @@
 import { MembersView } from "@/components/dashboard/members-view"
 
 export const metadata = {
-  title: "Anggota e-KTP — Perpustakaan UMKT",
+  title: "Anggota — Perpustakaan UMKT",
 }
 
 export default function MembersPage() {

@@ -1,9 +1,5 @@
-import { DeviceView } from "@/components/dashboard/device-view"
+import { redirect } from "next/navigation"
 
-export const metadata = {
-  title: "Perangkat & Alarm — Perpustakaan UMKT",
-}
-
-export default function DevicePage() {
-  return <DeviceView />
+export default function DeviceRedirectPage() {
+  redirect("/pengaturan")
 }

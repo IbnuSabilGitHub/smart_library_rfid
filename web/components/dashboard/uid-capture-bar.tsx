@@ -1,6 +1,10 @@
 "use client"
 
-import { ScanIcon } from "@phosphor-icons/react"
+import {
+  CheckCircleIcon,
+  ScanIcon,
+  WarningCircleIcon,
+} from "@phosphor-icons/react"
 
 import { useDashboard } from "@/components/dashboard/dashboard-provider"
 import {
@@ -52,39 +56,56 @@ export function UidCaptureBar({
     if (isRegActiveForMe) {
       await sendDeviceControl(
         { mode: "TRANSAKSI", registration_target: null },
-        "Kembali ke mode transaksi"
+        "Pemindaian dihentikan",
+        "Alat kembali siap untuk peminjaman dan pengembalian buku."
       )
       return
     }
 
     const regTitle =
       myTarget === "MEMBER"
-        ? "Mode registrasi e-KTP aktif (60 detik)"
-        : "Mode registrasi buku aktif (60 detik)"
+        ? "Pemindai e-KTP aktif (60 detik)"
+        : "Pemindai stiker buku aktif (60 detik)"
 
     await sendDeviceControl(
       { mode: "REGISTRASI", registration_target: myTarget },
       regTitle,
-      `Tempelkan ${targetLabel} pada pembaca RFID-RC522 untuk mengisi UID otomatis.`
+      `Silakan tempelkan ${targetLabel} pada alat pemindai.`
     )
   }
 
   async function handleResetCapturedUid() {
     await sendDeviceControl(
       { clear_reg_capture: true },
-      "Tangkapan UID direset",
-      "Silakan aktifkan mode registrasi lalu pindai ulang."
+      "Hasil pindaian dihapus",
+      "Klik Mulai pindai untuk memindai kartu atau stiker lain."
     )
   }
+
+  const stepTitle =
+    myTarget === "MEMBER"
+      ? "Langkah 1: Pindai kartu e-KTP"
+      : "Langkah 1: Pindai stiker buku"
+  const stepDescription =
+    myTarget === "MEMBER"
+      ? "Aktifkan pemindai, lalu tempelkan kartu e-KTP mahasiswa ke alat."
+      : "Aktifkan pemindai, lalu tempelkan stiker buku ke alat."
+
+  const buttonLabel = isRegActiveForMe
+    ? `Hentikan pemindaian (${device.mode_remaining_seconds} dtk)`
+    : isRegActiveForOther
+      ? myTarget === "MEMBER"
+        ? "Alihkan ke pindai e-KTP"
+        : "Alihkan ke pindai buku"
+      : myTarget === "MEMBER"
+        ? "Mulai pindai e-KTP"
+        : "Mulai pindai buku"
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Pemindai UID wajib scan (RFID-RC522)</CardTitle>
-        <CardDescription>
-          Pendaftaran hanya menerima UID dari pemindaian {targetLabel} pada Mode
-          Registrasi {myTarget === "MEMBER" ? "e-KTP" : "Buku"}.
-        </CardDescription>
+        <CardTitle>{stepTitle}</CardTitle>
+        <CardDescription>{stepDescription}</CardDescription>
         <CardAction>
           <Button
             type="button"
@@ -97,41 +118,38 @@ export function UidCaptureBar({
             ) : (
               <ScanIcon data-icon="inline-start" />
             )}
-            {isRegActiveForMe
-              ? `Kembali ke mode transaksi (${device.mode_remaining_seconds} dtk)`
-              : isRegActiveForOther
-                ? `Alihkan ke registrasi ${myTarget === "MEMBER" ? "e-KTP" : "buku"}`
-                : `Aktifkan registrasi ${myTarget === "MEMBER" ? "e-KTP" : "buku"}`}
+            {buttonLabel}
           </Button>
         </CardAction>
       </CardHeader>
       <CardContent>
         {hasCapturedForMe ? (
           <div className="flex flex-col gap-3 rounded-lg border border-primary/35 bg-primary/5 p-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-col gap-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-medium text-muted-foreground">
-                  UID tertangkap di Mode Registrasi
-                </span>
-                <Badge variant="default">
-                  {myTarget === "MEMBER"
-                    ? "e-KTP siap didaftarkan"
-                    : "Stiker siap didaftarkan"}
-                </Badge>
-                <Badge variant="secondary">
-                  {expectedTagType === "EKTP" ? "e-KTP" : "Stiker Buku"}
-                  {device.reg_captured_sak ? ` (${device.reg_captured_sak})` : ""}
-                </Badge>
-              </div>
-              <div className="flex flex-wrap items-baseline gap-3">
-                <span className="font-mono text-lg font-semibold tracking-wide">
-                  {formatUidSpaced(device.reg_captured_uid)}
-                </span>
-                {device.reg_captured_at ? (
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    pukul {formatTimeWita(device.reg_captured_at)} WITA
+            <div className="flex items-start gap-3">
+              <CheckCircleIcon
+                weight="duotone"
+                className="mt-0.5 size-5 shrink-0 text-primary"
+              />
+              <div className="flex flex-col gap-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold">
+                    {myTarget === "MEMBER"
+                      ? "Kartu e-KTP berhasil terbaca"
+                      : "Stiker buku berhasil terbaca"}
                   </span>
-                ) : null}
+                  <Badge variant="outline" className="font-mono text-xs">
+                    ID: {formatUidSpaced(device.reg_captured_uid)}
+                  </Badge>
+                  {device.reg_captured_at ? (
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      pukul {formatTimeWita(device.reg_captured_at)} WITA
+                    </span>
+                  ) : null}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Kode kartu sudah otomatis masuk ke formulir di bawah.
+                  Lanjutkan mengisi data.
+                </p>
               </div>
             </div>
 
@@ -142,53 +160,67 @@ export function UidCaptureBar({
               disabled={isControlling}
               onClick={handleResetCapturedUid}
             >
-              Reset UID
+              Pindai ulang
             </Button>
           </div>
         ) : isRegActiveForMe ? (
           <div className="flex flex-col gap-2 rounded-lg border border-primary/30 bg-muted/35 p-4">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground">
-                Mode Registrasi {myTarget === "MEMBER" ? "e-KTP" : "Buku"} aktif
-              </span>
               <Badge variant="default" className="tabular-nums">
-                Menunggu tap ({device.mode_remaining_seconds} dtk)
+                Menunggu kartu ({device.mode_remaining_seconds} dtk)
               </Badge>
+              <span className="text-sm font-medium">
+                Tempelkan {targetLabel} pada alat pemindai sekarang...
+              </span>
             </div>
-            <p className="text-sm font-medium">
-              Tempelkan {targetLabel} pada pembaca RFID-RC522...
-            </p>
             {showLiveRejection ? (
               <p className="text-xs font-medium text-destructive">
-                Scan ditolak alat: {device.last_oled_title ?? "Tidak sesuai"}
-                {device.last_oled_detail ? ` — ${device.last_oled_detail}` : ""}
+                Pemindaian ditolak: {device.last_oled_title ?? "Tidak sesuai"}
+                {device.last_oled_detail ? ` (${device.last_oled_detail})` : ""}
               </p>
-            ) : null}
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Pemindai otomatis kembali ke mode normal setelah 60 detik.
+              </p>
+            )}
           </div>
         ) : isRegActiveForOther ? (
           <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/35 p-4">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline">
-                {device.registration_target === null
-                  ? "Mode Reg. Umum"
-                  : `Aktif di Reg. ${device.registration_target === "MEMBER" ? "e-KTP" : "Buku"}`}
+                {device.registration_target === "MEMBER"
+                  ? "Sedang memindai e-KTP"
+                  : device.registration_target === "BOOK"
+                    ? "Sedang memindai buku"
+                    : "Sedang mode pindai"}
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground">
-              Mode registrasi sedang aktif di halaman lain. Klik tombol di atas
-              untuk mengalihkan ke registrasi{" "}
-              {myTarget === "MEMBER" ? "e-KTP" : "buku"}.
+              Pemindai sedang aktif untuk keperluan lain. Klik tombol di kanan
+              atas untuk mengalihkan ke halaman ini.
             </p>
           </div>
-        ) : (
-          <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/35 p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline">Mode transaksi</Badge>
+        ) : !device.online ? (
+          <div className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/5 p-4">
+            <WarningCircleIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
+            <div className="flex flex-col gap-0.5">
+              <span className="text-xs font-medium text-destructive">
+                Alat pemindai sedang tidak terhubung
+              </span>
+              <p className="text-xs text-muted-foreground">
+                Pastikan alat sudah menyala, lalu klik tombol Mulai pindai di
+                kanan atas untuk mendaftarkan {targetLabel}.
+              </p>
             </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1 rounded-lg border border-dashed border-border bg-muted/25 p-4">
+            <span className="text-xs font-medium">
+              Siap memindai {targetLabel}
+            </span>
             <p className="text-xs text-muted-foreground">
-              Belum ada UID tertangkap. Klik &ldquo;Aktifkan registrasi{" "}
-              {myTarget === "MEMBER" ? "e-KTP" : "buku"}&rdquo; lalu tempelkan{" "}
-              {targetLabel} pada pembaca RFID-RC522.
+              Klik tombol Mulai pindai di kanan atas, lalu tempelkan{" "}
+              {targetLabel} ke alat pemindai.
             </p>
           </div>
         )}
