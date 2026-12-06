@@ -3,6 +3,7 @@
 import * as React from "react"
 import {
   BookOpenIcon,
+  CheckCircleIcon,
   MagnifyingGlassIcon,
   PlusIcon,
   TrashIcon,
@@ -131,7 +132,7 @@ export function BooksView() {
       } else {
         rackMap.set(code, {
           code,
-          label: "Kategori kustom",
+          label: "Rak tambahan",
           count: 1,
           presetIndex: Number.MAX_SAFE_INTEGER,
         })
@@ -175,29 +176,28 @@ export function BooksView() {
       }
 
       if (scan.tagType && scan.tagType !== "STICKER") {
-        const sakInfo = scan.sak ? ` (SAK ${scan.sak})` : ""
         const msg =
           scan.tagType === "EKTP"
-            ? `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai kartu e-KTP${sakInfo}, bukan Stiker Buku. Daftarkan melalui menu Manajemen Anggota.`
-            : `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai kartu/tag non-standar${sakInfo}, bukan Stiker Buku NTAG 7-byte (SAK 0x00).`
+            ? "Yang dipindai adalah kartu e-KTP, bukan stiker buku. Tempelkan stiker buku atau buka menu Anggota."
+            : "Stiker tidak dikenali. Gunakan stiker buku yang valid."
         setBookError(msg)
         toast.add({
           type: "error",
           title:
             scan.tagType === "EKTP"
-              ? "Jenis tag tidak cocok (e-KTP)"
-              : "Tag non-standar ditolak",
+              ? "Yang dipindai adalah kartu e-KTP"
+              : "Stiker tidak dikenali",
           description: msg,
         })
         return
       }
 
       if (scan.action === "DENIED") {
-        const msg = `UID ${formatUidSpaced(scan.uid)} sudah terdaftar (${scan.oledDetail ?? "data sudah ada"}). Gunakan stiker RFID yang belum terdaftar.`
+        const msg = `Stiker buku ini sudah terdaftar (${scan.oledDetail ?? "data sudah ada"}). Gunakan stiker yang belum terdaftar.`
         setBookError(msg)
         toast.add({
           type: "error",
-          title: "UID sudah terdaftar",
+          title: "Stiker buku sudah terdaftar",
           description: msg,
         })
         return
@@ -206,8 +206,9 @@ export function BooksView() {
       setBookError(null)
       toast.add({
         type: "info",
-        title: "UID tag buku tertangkap dari RFID-RC522",
-        description: `${formatUidSpaced(scan.uid)} otomatis dimasukkan ke formulir buku.`,
+        title: "Stiker buku terbaca",
+        description:
+          "Silakan isi judul buku dan lokasi rak lalu klik Simpan buku.",
       })
     })
   }, [subscribeRegScan])
@@ -241,13 +242,13 @@ export function BooksView() {
       toast.add({
         type: "success",
         title: "Buku berhasil ditambahkan",
-        description: `"${data.book?.judul}" (${data.book?.kode_rak}) berstatus TERSEDIA.`,
+        description: `"${data.book?.judul}" (${data.book?.kode_rak}) siap dipinjam.`,
       })
       setBookTitle("")
       setBookRack("")
       await refreshNow(false)
     } catch {
-      setBookError("Tidak dapat menghubungi server Next.js.")
+      setBookError("Tidak dapat terhubung ke server. Coba lagi sebentar lagi.")
     } finally {
       setSavingBook(false)
     }
@@ -281,7 +282,8 @@ export function BooksView() {
       toast.add({
         type: "error",
         title: "Koneksi gagal",
-        description: "Tidak dapat menghubungi server Next.js.",
+        description:
+          "Tidak dapat terhubung ke server. Coba lagi sebentar lagi.",
       })
     } finally {
       setDeletingId(null)
@@ -305,48 +307,51 @@ export function BooksView() {
 
   return (
     <div className="flex flex-col gap-6">
-      <UidCaptureBar
-        targetLabel="stiker RFID buku"
-        expectedTagType="STICKER"
-      />
+      <UidCaptureBar targetLabel="stiker buku" expectedTagType="STICKER" />
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
         <Card className="lg:col-span-5 xl:col-span-4">
           <CardHeader>
-            <CardTitle>Tambah koleksi buku</CardTitle>
+            <CardTitle>Langkah 2: Isi data buku</CardTitle>
             <CardDescription>
-              Daftarkan stiker RFID 13,56 MHz yang ditempel pada buku koleksi
-              Perpustakaan UMKT.
+              Lengkapi judul buku dan lokasi rak setelah stiker buku berhasil
+              dipindai.
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex-1">
+          <CardContent>
             <form
               onSubmit={handleCreateBook}
-              className="flex h-full flex-col justify-between gap-4"
+              className="flex flex-col gap-5"
             >
               <FieldGroup className="gap-4">
                 <Field data-invalid={Boolean(bookError)}>
-                  <FieldLabel htmlFor="book-uid-input">UID tag buku</FieldLabel>
-                  <Input
-                    id="book-uid-input"
-                    placeholder="Wajib scan stiker buku pada RFID-RC522"
-                    className="cursor-not-allowed bg-muted/40 font-mono uppercase placeholder:normal-case"
-                    value={bookUid}
-                    readOnly
-                    aria-invalid={Boolean(bookError)}
-                    required
-                  />
-                  <FieldDescription>
-                    Terisi otomatis setelah scan stiker NTAG 7-byte pada Mode
-                    Registrasi Buku (input manual dinonaktifkan).
-                  </FieldDescription>
+                  <FieldLabel>Stiker buku</FieldLabel>
+                  {bookUid ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/5 px-3 py-2.5">
+                      <span className="flex items-center gap-2 text-sm font-medium">
+                        <CheckCircleIcon
+                          weight="duotone"
+                          className="size-4 text-primary"
+                        />
+                        Stiker buku siap didaftarkan
+                      </span>
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {formatUidSpaced(bookUid)}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-dashed border-border bg-muted/25 px-3 py-2.5 text-xs text-muted-foreground">
+                      Belum ada stiker dipindai. Klik Mulai pindai buku di
+                      bagian atas.
+                    </div>
+                  )}
                 </Field>
 
                 <Field data-invalid={Boolean(bookError)}>
                   <FieldLabel htmlFor="book-title-input">Judul buku</FieldLabel>
                   <Input
                     id="book-title-input"
-                    placeholder="Contoh: Internet of Things dengan ESP32"
+                    placeholder="Contoh: Pemrograman Web Modern"
                     value={bookTitle}
                     onChange={(e) => setBookTitle(e.target.value)}
                     aria-invalid={Boolean(bookError)}
@@ -355,7 +360,7 @@ export function BooksView() {
                 </Field>
 
                 <Field data-invalid={Boolean(bookError)}>
-                  <FieldLabel htmlFor="book-rack-input">Kode rak</FieldLabel>
+                  <FieldLabel htmlFor="book-rack-input">Lokasi rak</FieldLabel>
                   <Input
                     id="book-rack-input"
                     list="book-rack-suggestions"
@@ -376,8 +381,7 @@ export function BooksView() {
                     ))}
                   </datalist>
                   <FieldDescription>
-                    Top 5 kategori terbanyak di database tampil sebagai tombol
-                    cepat. Ketik manual atau buka Semua rak untuk kategori lain.
+                    Pilih salah satu rak di bawah atau ketik kode rak baru.
                   </FieldDescription>
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {topRackOptions.map((item) => (
@@ -390,13 +394,12 @@ export function BooksView() {
                             ? "default"
                             : "outline"
                         }
-                        className="h-7 px-2 font-mono text-xs"
                         title={`${item.label} (${item.count} buku)`}
                         onClick={() => selectRack(item.code)}
                       >
-                        {item.code}
+                        <span className="font-mono text-xs">{item.code}</span>
                         {item.count > 0 ? (
-                          <span className="ml-1 text-[10px] opacity-75 tabular-nums">
+                          <span className="text-[11px] opacity-75 tabular-nums">
                             ({item.count})
                           </span>
                         ) : null}
@@ -406,7 +409,6 @@ export function BooksView() {
                       type="button"
                       size="sm"
                       variant="secondary"
-                      className="h-7 px-2 text-xs"
                       onClick={() => setRackSheetOpen(true)}
                     >
                       <MagnifyingGlassIcon data-icon="inline-start" />
@@ -435,7 +437,7 @@ export function BooksView() {
           <CardHeader>
             <CardTitle>Daftar koleksi buku ({books.length})</CardTitle>
             <CardDescription>
-              Status ketersediaan fisik dan posisi rak buku
+              Ketersediaan buku dan lokasi rak saat ini.
             </CardDescription>
           </CardHeader>
           <CardContent className="gap-4">
@@ -456,13 +458,13 @@ export function BooksView() {
                 <ToggleGroupItem value="DIPINJAM">Dipinjam</ToggleGroupItem>
               </ToggleGroup>
 
-              <InputGroup className="sm:w-56">
+              <InputGroup className="sm:w-72">
                 <InputGroupAddon>
                   <MagnifyingGlassIcon />
                 </InputGroupAddon>
                 <InputGroupInput
                   type="search"
-                  placeholder="Cari judul, rak, UID..."
+                  placeholder="Cari judul, rak, atau stiker..."
                   value={bookSearch}
                   onChange={(e) => setBookSearch(e.target.value)}
                 />
@@ -475,9 +477,15 @@ export function BooksView() {
                   <EmptyMedia variant="icon">
                     <BookOpenIcon />
                   </EmptyMedia>
-                  <EmptyTitle>Belum ada koleksi buku</EmptyTitle>
+                  <EmptyTitle>
+                    {books.length === 0
+                      ? "Belum ada koleksi buku"
+                      : "Tidak ada buku yang cocok"}
+                  </EmptyTitle>
                   <EmptyDescription>
-                    Daftarkan stiker RFID buku melalui formulir di samping.
+                    {books.length === 0
+                      ? "Pindai stiker buku lalu isi formulir di samping."
+                      : "Coba ubah filter atau kata kunci pencarian Anda."}
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
@@ -485,8 +493,8 @@ export function BooksView() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Judul &amp; rak</TableHead>
-                    <TableHead>UID tag</TableHead>
+                    <TableHead>Judul buku</TableHead>
+                    <TableHead>Rak</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead className="text-right">Hapus</TableHead>
                   </TableRow>
@@ -500,16 +508,17 @@ export function BooksView() {
                         <TableCell>
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{book.judul}</span>
-                            <span className="font-mono text-xs text-muted-foreground">
-                              {book.kode_rak}
-                              {book.current_borrower_name
-                                ? ` (${book.current_borrower_name})`
-                                : ""}
-                            </span>
+                            {book.current_borrower_name ? (
+                              <span className="text-xs text-muted-foreground">
+                                Dipinjam oleh {book.current_borrower_name}
+                              </span>
+                            ) : null}
                           </div>
                         </TableCell>
-                        <TableCell className="font-mono text-xs">
-                          {formatUidSpaced(book.uid_buku)}
+                        <TableCell>
+                          <Badge variant="outline" className="font-mono">
+                            {book.kode_rak}
+                          </Badge>
                         </TableCell>
                         <TableCell>
                           <Badge
@@ -573,10 +582,10 @@ export function BooksView() {
       <Sheet open={rackSheetOpen} onOpenChange={setRackSheetOpen}>
         <SheetContent side="right" className="flex flex-col gap-0 p-0">
           <SheetHeader className="border-b border-border">
-            <SheetTitle>Pilih kategori rak ({rackOptions.length})</SheetTitle>
+            <SheetTitle>Pilih lokasi rak ({rackOptions.length})</SheetTitle>
             <SheetDescription>
-              Diurutkan dari kategori buku terbanyak di database. Anda juga
-              bisa membuat kode rak baru.
+              Diurutkan dari rak dengan buku terbanyak. Anda juga bisa mengetik
+              kode rak baru.
             </SheetDescription>
           </SheetHeader>
           <div className="flex flex-1 flex-col gap-3 overflow-hidden p-4">
@@ -604,7 +613,7 @@ export function BooksView() {
               </Button>
             ) : null}
 
-            <div className="flex-1 space-y-1.5 overflow-y-auto pr-1">
+            <div className="flex flex-1 flex-col gap-1.5 overflow-y-auto pr-1">
               {filteredSheetRacks.length === 0 ? (
                 <p className="py-6 text-center text-xs text-muted-foreground">
                   Tidak ada rak yang cocok. Tekan tombol di atas untuk membuat

@@ -1,13 +1,12 @@
 "use client"
 
 import * as React from "react"
+import Link from "next/link"
 import {
   ArrowCounterClockwiseIcon,
   BooksIcon,
-  ClockCountdownIcon,
   MagnifyingGlassIcon,
   PlusIcon,
-  SlidersHorizontalIcon,
 } from "@phosphor-icons/react"
 
 import { useDashboard } from "@/components/dashboard/dashboard-provider"
@@ -42,8 +41,6 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty"
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
 import {
   InputGroup,
   InputGroupAddon,
@@ -66,39 +63,12 @@ import type { LoanRecord } from "@/lib/types"
 type LoanFilter = "SEMUA" | "DIPINJAM" | "TERLAMBAT" | "DIKEMBALIKAN"
 
 export function CirculationView() {
-  const { snapshot, isControlling, sendDeviceControl, refreshNow } =
-    useDashboard()
+  const { snapshot, refreshNow } = useDashboard()
   const { loans, kpi, device } = snapshot
 
   const [filter, setFilter] = React.useState<LoanFilter>("SEMUA")
   const [query, setQuery] = React.useState("")
   const [busyLoanId, setBusyLoanId] = React.useState<number | null>(null)
-  const [durationOverride, setDurationOverride] = React.useState<number | null>(
-    null
-  )
-  const [quotaOverride, setQuotaOverride] = React.useState<number | null>(null)
-
-  const durationDraft = durationOverride ?? device.loan_duration_days
-  const quotaDraft = quotaOverride ?? device.max_active_loans
-  const policyDirty =
-    durationDraft !== device.loan_duration_days ||
-    quotaDraft !== device.max_active_loans
-
-  async function handleSavePolicy(event: React.FormEvent) {
-    event.preventDefault()
-    const ok = await sendDeviceControl(
-      {
-        loan_duration_days: durationDraft,
-        max_active_loans: quotaDraft,
-      },
-      "Kebijakan sirkulasi disimpan",
-      `Durasi pinjam baru ${durationDraft} hari, kuota maksimal ${quotaDraft} buku aktif.`
-    )
-    if (ok) {
-      setDurationOverride(null)
-      setQuotaOverride(null)
-    }
-  }
 
   const normalizedQuery = query.trim().toLowerCase()
 
@@ -133,45 +103,6 @@ export function CirculationView() {
     )
   })
 
-  async function handleSimulateOverdue(loan: LoanRecord) {
-    setBusyLoanId(loan.id)
-    try {
-      const response = await fetch(`/api/loans/${loan.id}/simulate-overdue`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ days: 3 }),
-      })
-      const data = (await response.json()) as {
-        ok?: boolean
-        message?: string
-      }
-
-      if (!response.ok || !data.ok) {
-        toast.add({
-          type: "error",
-          title: "Simulasi gagal",
-          description: data.message ?? "Tidak dapat mengubah jatuh tempo.",
-        })
-        return
-      }
-
-      toast.add({
-        type: "warning",
-        title: "Jatuh tempo dimundurkan 3 hari",
-        description: `Tap tag "${loan.book_judul}" di RFID-RC522 untuk menguji alarm dan notifikasi keterlambatan.`,
-      })
-      await refreshNow(false)
-    } catch {
-      toast.add({
-        type: "error",
-        title: "Koneksi gagal",
-        description: "Tidak dapat menghubungi server Next.js.",
-      })
-    } finally {
-      setBusyLoanId(null)
-    }
-  }
-
   async function handleExtendLoan(loan: LoanRecord) {
     setBusyLoanId(loan.id)
     try {
@@ -197,7 +128,7 @@ export function CirculationView() {
 
       toast.add({
         type: "success",
-        title: `Jatuh tempo diperpanjang (+${device.loan_duration_days} hari)`,
+        title: `Masa pinjam diperpanjang (+${device.loan_duration_days} hari)`,
         description: `"${loan.book_judul}" untuk ${loan.member_nama} kini jatuh tempo ${formatDateShortWita(data.loan?.due_at ?? loan.due_at)}.`,
       })
       await refreshNow(false)
@@ -205,7 +136,8 @@ export function CirculationView() {
       toast.add({
         type: "error",
         title: "Koneksi gagal",
-        description: "Tidak dapat menghubungi server Next.js.",
+        description:
+          "Tidak dapat terhubung ke server. Coba lagi sebentar lagi.",
       })
     } finally {
       setBusyLoanId(null)
@@ -246,7 +178,8 @@ export function CirculationView() {
       toast.add({
         type: "error",
         title: "Koneksi gagal",
-        description: "Tidak dapat menghubungi server Next.js.",
+        description:
+          "Tidak dapat terhubung ke server. Coba lagi sebentar lagi.",
       })
     } finally {
       setBusyLoanId(null)
@@ -264,7 +197,7 @@ export function CirculationView() {
     if (loan.status === "DIPINJAM" && loan.is_overdue) {
       return (
         <Badge variant="destructive">
-          Lewat jatuh tempo ({loan.overdue_days} hr)
+          Terlambat ({loan.overdue_days} hr)
         </Badge>
       )
     }
@@ -276,10 +209,10 @@ export function CirculationView() {
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Compact horizontal circulation summary */}
+      {/* Consistent 4-Metric Summary Strip */}
       <div className="grid grid-cols-2 gap-4 rounded-xl border border-border bg-card px-5 py-4 md:flex md:items-center md:justify-between">
         <div className="flex flex-col gap-0.5">
-          <span className="text-xs text-muted-foreground">Pinjaman aktif</span>
+          <span className="text-xs text-muted-foreground">Sedang dipinjam</span>
           <span className="font-heading text-2xl font-semibold tabular-nums">
             {kpi.active_loans}
           </span>
@@ -289,18 +222,23 @@ export function CirculationView() {
 
         <div className="flex flex-col gap-0.5">
           <span className="text-xs text-muted-foreground">
-            Melewati jatuh tempo
+            Lewat jatuh tempo
           </span>
-          <span className="font-heading text-2xl font-semibold tabular-nums">
-            {kpi.overdue_loans}
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="font-heading text-2xl font-semibold tabular-nums">
+              {kpi.overdue_loans}
+            </span>
+            <Badge variant={kpi.overdue_loans > 0 ? "destructive" : "secondary"}>
+              {kpi.overdue_loans > 0 ? "Perlu perhatian" : "Aman"}
+            </Badge>
+          </div>
         </div>
 
         <Separator orientation="vertical" className="hidden h-10 md:block" />
 
         <div className="flex flex-col gap-0.5">
           <span className="text-xs text-muted-foreground">
-            Riwayat selesai
+            Sudah dikembalikan
           </span>
           <span className="font-heading text-2xl font-semibold tabular-nums">
             {returnedCount}
@@ -310,151 +248,31 @@ export function CirculationView() {
         <Separator orientation="vertical" className="hidden h-10 md:block" />
 
         <div className="flex flex-col gap-0.5">
-          <span className="text-xs text-muted-foreground">Buku tersedia</span>
-          <span className="font-heading text-2xl font-semibold tabular-nums">
-            {kpi.available_books}/{kpi.total_books}
-          </span>
+          <span className="text-xs text-muted-foreground">Aturan berlaku</span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-sm font-semibold tabular-nums">
+              {device.loan_duration_days} hari, maks. {device.max_active_loans}{" "}
+              buku
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              render={<Link href="/pengaturan" />}
+              nativeButton={false}
+            >
+              Ubah
+            </Button>
+          </div>
         </div>
       </div>
 
+      {/* Main Circulation Table */}
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <SlidersHorizontalIcon className="size-4 text-primary" />
-            Kebijakan sirkulasi perpustakaan
-          </CardTitle>
+          <CardTitle>Daftar peminjaman &amp; pengembalian</CardTitle>
           <CardDescription>
-            Atur durasi peminjaman standar dan batas kuota buku aktif per
-            mahasiswa dari dashboard admin.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleSavePolicy} className="flex flex-col gap-4">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Field>
-                <div className="flex items-center justify-between gap-2">
-                  <FieldLabel htmlFor="circulation-duration-input">
-                    Durasi pinjam bawaan (hari)
-                  </FieldLabel>
-                  <Input
-                    id="circulation-duration-input"
-                    type="number"
-                    min={1}
-                    max={30}
-                    step={1}
-                    value={durationDraft}
-                    onChange={(e) => {
-                      const parsed = Number(e.target.value)
-                      if (Number.isFinite(parsed)) {
-                        setDurationOverride(
-                          Math.min(Math.max(Math.round(parsed), 1), 30)
-                        )
-                      }
-                    }}
-                    disabled={isControlling}
-                    className="w-24 text-right font-mono tabular-nums"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {[3, 7, 14].map((days) => (
-                    <Button
-                      key={days}
-                      type="button"
-                      size="sm"
-                      variant={durationDraft === days ? "default" : "outline"}
-                      className="h-7 px-2.5 font-mono text-xs"
-                      disabled={isControlling}
-                      onClick={() => setDurationOverride(days)}
-                    >
-                      {days} hari
-                    </Button>
-                  ))}
-                </div>
-                <FieldDescription>
-                  Hanya berlaku untuk peminjaman baru. Jatuh tempo pinjaman yang
-                  sedang berjalan tidak berubah surut.
-                </FieldDescription>
-              </Field>
-
-              <Field>
-                <div className="flex items-center justify-between gap-2">
-                  <FieldLabel htmlFor="circulation-quota-input">
-                    Kuota maks. pinjaman aktif (buku)
-                  </FieldLabel>
-                  <Input
-                    id="circulation-quota-input"
-                    type="number"
-                    min={1}
-                    max={10}
-                    step={1}
-                    value={quotaDraft}
-                    onChange={(e) => {
-                      const parsed = Number(e.target.value)
-                      if (Number.isFinite(parsed)) {
-                        setQuotaOverride(
-                          Math.min(Math.max(Math.round(parsed), 1), 10)
-                        )
-                      }
-                    }}
-                    disabled={isControlling}
-                    className="w-24 text-right font-mono tabular-nums"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {[1, 2, 3, 5].map((quota) => (
-                    <Button
-                      key={quota}
-                      type="button"
-                      size="sm"
-                      variant={quotaDraft === quota ? "default" : "outline"}
-                      className="h-7 px-2.5 font-mono text-xs"
-                      disabled={isControlling}
-                      onClick={() => setQuotaOverride(quota)}
-                    >
-                      {quota} buku
-                    </Button>
-                  ))}
-                </div>
-                <FieldDescription>
-                  Jika kuota diturunkan (misal 3 &rarr; 2), pinjaman aktif yang
-                  sudah ada tetap sah dan pengembalian tetap normal, namun
-                  pinjam baru diblokir hingga berada di bawah batas baru.
-                </FieldDescription>
-              </Field>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-              <span className="text-xs text-muted-foreground">
-                Aturan aktif saat ini:{" "}
-                <strong className="font-mono text-foreground tabular-nums">
-                  {device.loan_duration_days} hari
-                </strong>{" "}
-                &bull; maksimal{" "}
-                <strong className="font-mono text-foreground tabular-nums">
-                  {device.max_active_loans} buku
-                </strong>{" "}
-                per anggota.
-              </span>
-              <Button type="submit" size="sm" disabled={!policyDirty || isControlling}>
-                {isControlling ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <SlidersHorizontalIcon data-icon="inline-start" />
-                )}
-                Simpan kebijakan
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Sirkulasi peminjaman &amp; pengembalian</CardTitle>
-          <CardDescription>
-            Kuota maksimal {device.max_active_loans} buku aktif per anggota
-            dengan durasi pinjam {device.loan_duration_days} hari. Gunakan
-            Simulasi terlambat untuk menguji skenario keterlambatan saat demo.
+            Kelola buku yang sedang dipinjam, perpanjang masa pinjam, atau
+            catat pengembalian.
           </CardDescription>
         </CardHeader>
         <CardContent className="gap-5">
@@ -484,7 +302,7 @@ export function CirculationView() {
               </InputGroupAddon>
               <InputGroupInput
                 type="search"
-                placeholder="Cari nama, NIM, judul, rak..."
+                placeholder="Cari nama, NIM, judul buku, atau rak..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -497,11 +315,11 @@ export function CirculationView() {
                 <EmptyMedia variant="icon">
                   <BooksIcon />
                 </EmptyMedia>
-                <EmptyTitle>Tidak ada data sirkulasi</EmptyTitle>
+                <EmptyTitle>Tidak ada data peminjaman</EmptyTitle>
                 <EmptyDescription>
                   {loans.length === 0
-                    ? "Belum ada transaksi peminjaman. Tap e-KTP lalu tag buku di pembaca RFID."
-                    : "Tidak ada transaksi yang cocok dengan filter atau pencarian saat ini."}
+                    ? "Belum ada transaksi peminjaman. Tempelkan kartu e-KTP lalu stiker buku di alat pemindai."
+                    : "Tidak ada data yang cocok dengan filter atau kata kunci pencarian."}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -572,26 +390,6 @@ export function CirculationView() {
                                 <PlusIcon data-icon="inline-start" />
                               )}
                               Perpanjang (+{device.loan_duration_days} hr)
-                            </Button>
-
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              disabled={isBusy || loan.is_overdue}
-                              title={
-                                loan.is_overdue
-                                  ? "Peminjaman ini sudah melewati jatuh tempo"
-                                  : "Mundurkan jatuh tempo 3 hari untuk uji skenario terlambat"
-                              }
-                              onClick={() => handleSimulateOverdue(loan)}
-                            >
-                              {isBusy ? (
-                                <Spinner data-icon="inline-start" />
-                              ) : (
-                                <ClockCountdownIcon data-icon="inline-start" />
-                              )}
-                              Simulasi terlambat
                             </Button>
 
                             <AlertDialog>

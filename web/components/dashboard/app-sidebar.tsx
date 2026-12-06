@@ -6,11 +6,12 @@ import {
   ArrowsLeftRightIcon,
   BookOpenIcon,
   BooksIcon,
-  CpuIcon,
+  SlidersHorizontalIcon,
   SquaresFourIcon,
   UsersIcon,
   WifiHighIcon,
   WifiSlashIcon,
+  WrenchIcon,
 } from "@phosphor-icons/react"
 
 import { useDashboard } from "@/components/dashboard/dashboard-provider"
@@ -43,39 +44,18 @@ export function AppSidebar() {
     }
   }
 
-  const deviceBadge = device.env_alert_active
-    ? "Bahaya"
-    : device.mode === "REGISTRASI"
-      ? device.registration_target === "MEMBER"
-        ? "Reg KTP"
-        : device.registration_target === "BOOK"
-          ? "Reg Buku"
-          : "Reg"
-      : undefined
-
   const navGroups = [
     {
-      label: "Pemantauan",
+      label: "Utama",
       items: [
         {
-          title: "Ringkasan",
+          title: "Beranda",
           href: "/",
           icon: SquaresFourIcon,
           badge: undefined as string | number | undefined,
         },
         {
-          title: "Perangkat & Alarm",
-          href: "/perangkat",
-          icon: CpuIcon,
-          badge: deviceBadge,
-        },
-      ],
-    },
-    {
-      label: "Layanan",
-      items: [
-        {
-          title: "Sirkulasi",
+          title: "Peminjaman",
           href: "/sirkulasi",
           icon: ArrowsLeftRightIcon,
           badge: kpi.active_loans > 0 ? kpi.active_loans : undefined,
@@ -83,10 +63,10 @@ export function AppSidebar() {
       ],
     },
     {
-      label: "Direktori",
+      label: "Data Master",
       items: [
         {
-          title: "Anggota e-KTP",
+          title: "Anggota",
           href: "/anggota",
           icon: UsersIcon,
           badge: kpi.total_members,
@@ -99,7 +79,25 @@ export function AppSidebar() {
         },
       ],
     },
+    {
+      label: "Pengaturan",
+      items: [
+        {
+          title: "Pengaturan",
+          href: "/pengaturan",
+          icon: SlidersHorizontalIcon,
+          badge: device.env_alert_active ? "Waspada" : undefined,
+        },
+      ],
+    },
   ]
+
+  const modeBadge =
+    device.mode === "REGISTRASI"
+      ? "Pindai"
+      : device.test_buzzer_pending
+        ? "Uji"
+        : undefined
 
   return (
     <Sidebar collapsible="icon">
@@ -119,7 +117,7 @@ export function AppSidebar() {
                   Perpustakaan UMKT
                 </span>
                 <span className="truncate text-xs text-sidebar-foreground/70">
-                  Sirkulasi RFID &amp; IoT
+                  Sistem Sirkulasi Buku
                 </span>
               </div>
             </SidebarMenuButton>
@@ -171,14 +169,27 @@ export function AppSidebar() {
           <SidebarMenuItem>
             <SidebarMenuButton
               size="sm"
+              isActive={pathname.startsWith("/teknis")}
+              tooltip="Diagnostik & Uji Alat"
+              render={<Link href="/teknis" onClick={closeOnMobile} />}
+            >
+              <WrenchIcon />
+              <span>Diagnostik &amp; Uji Alat</span>
+            </SidebarMenuButton>
+            {modeBadge ? <SidebarMenuBadge>{modeBadge}</SidebarMenuBadge> : null}
+          </SidebarMenuItem>
+
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              size="sm"
               tooltip={
-                device.online ? "ESP32 Online" : "ESP32 Offline"
+                device.online ? "Alat Pemindai Siap" : "Alat Pemindai Terputus"
               }
-              render={<Link href="/perangkat" onClick={closeOnMobile} />}
+              render={<Link href="/teknis" onClick={closeOnMobile} />}
             >
               {device.online ? <WifiHighIcon /> : <WifiSlashIcon />}
               <span className="flex-1 truncate">
-                {device.online ? "ESP32 Online" : "ESP32 Offline"}
+                {device.online ? "Alat Siap" : "Alat Terputus"}
               </span>
             </SidebarMenuButton>
             {kpi.latest_temperature !== null && kpi.latest_humidity !== null ? (

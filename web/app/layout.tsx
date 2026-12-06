@@ -22,9 +22,9 @@ const fontMono = Geist_Mono({
 })
 
 export const metadata = {
-  title: "Perpustakaan UMKT — Sirkulasi RFID & Monitor Ruang Koleksi",
+  title: "Perpustakaan UMKT — Dashboard Layanan & Koleksi",
   description:
-    "Panel pemantauan sirkulasi buku berbasis e-KTP RFID dan kondisi suhu/kelembapan ruang koleksi Perpustakaan UMKT.",
+    "Panel pengelolaan peminjaman buku, pendaftaran anggota, dan pemantauan kondisi ruang koleksi Perpustakaan UMKT.",
 }
 
 export default function RootLayout({

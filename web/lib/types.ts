@@ -133,6 +133,7 @@ export interface DashboardSnapshot {
   kpi: DashboardKpi
   device: DeviceStateSnapshot
   telemetry: TelemetryPoint[]
+  telemetry_chart?: TelemetryPoint[]
   loans: LoanRecord[]
   members: MemberRecord[]
   books: BookRecord[]
