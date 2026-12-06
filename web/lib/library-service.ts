@@ -561,7 +561,7 @@ export function processRfidScan(
           active_member_uid: null,
           active_member_name: null,
           oled_title: "Tag Non-Standar",
-          oled_detail: truncateOled(sak ? `SAK ${sak}` : uid),
+          oled_detail: "Pakai KTP/Stiker",
           buzzer: "FAST_3",
           led: "RED_SOLID",
           message: `Tag ${uid} (SAK ${sak ?? "-"}) bukan e-KTP 7-byte (SAK 0x20) maupun stiker buku 7-byte (SAK 0x00).`,
@@ -668,10 +668,10 @@ export function processRfidScan(
             : "Tag RFID"
       const oledTitle =
         tagType === "EKTP"
-          ? "UID e-KTP Siap"
+          ? "e-KTP Terbaca"
           : tagType === "STICKER"
-            ? "UID Stiker Siap"
-            : "UID Terkirim"
+            ? "Stiker Terbaca"
+            : "Tag Terbaca"
 
       const capturedTarget: RegistrationTarget | null =
         state.registration_target ??
@@ -699,7 +699,7 @@ export function processRfidScan(
         active_member_uid: null,
         active_member_name: null,
         oled_title: oledTitle,
-        oled_detail: truncateOled(uid),
+        oled_detail: "Isi Form di Web",
         buzzer: "SHORT_1",
         led: "GREEN_BLINK",
         message: `UID ${tagLabel} berhasil dikirim ke formulir registrasi web.`,
@@ -1039,7 +1039,7 @@ export function processRfidScan(
       active_member_uid: null,
       active_member_name: null,
       oled_title: "Tidak Terdaftar",
-      oled_detail: truncateOled(uid),
+      oled_detail: "Daftar ke Petugas",
       buzzer: "FAST_3",
       led: "RED_SOLID",
       message: `Kartu atau tag dengan UID ${uid} belum terdaftar di sistem.`,
@@ -2084,6 +2084,101 @@ function mapLoanRow(row: RawLoanRow, nowMs: number): LoanRecord {
   }
 }
 
+function buildChartTelemetrySeries(rows: RawTelemetryRow[]): TelemetryPoint[] {
+  if (rows.length === 0) {
+    return []
+  }
+
+  const mapped: TelemetryPoint[] = rows.map((row) => ({
+    id: row.id,
+    temperature: row.temperature,
+    humidity: row.humidity,
+    is_alert: Boolean(row.is_alert),
+    recorded_at: row.recorded_at,
+  }))
+
+  const MAX_CHART_POINTS = 40
+  if (mapped.length <= MAX_CHART_POINTS) {
+    return mapped
+  }
+
+  const firstMs = Date.parse(mapped[0].recorded_at)
+  const lastMs = Date.parse(mapped[mapped.length - 1].recorded_at)
+  const spanMs =
+    Number.isFinite(firstMs) && Number.isFinite(lastMs)
+      ? Math.max(0, lastMs - firstMs)
+      : 0
+
+  // If timestamps are all within < 60s (e.g. burst test script), sample evenly by index
+  if (spanMs < 60_000) {
+    const sampled: TelemetryPoint[] = []
+    const step = (mapped.length - 1) / (MAX_CHART_POINTS - 1)
+    for (let i = 0; i < MAX_CHART_POINTS; i += 1) {
+      sampled.push(mapped[Math.round(i * step)])
+    }
+    return sampled
+  }
+
+  // Time-bucketed aggregation so slow DHT11 climate drift across hours is clearly visible
+  const targetBuckets = 36
+  const rawBucketMs = Math.ceil(spanMs / targetBuckets)
+  const minuteMs = 60_000
+  const bucketMs = Math.max(minuteMs, Math.ceil(rawBucketMs / minuteMs) * minuteMs)
+
+  const buckets = new Map<
+    number,
+    {
+      id: number
+      tempSum: number
+      humSum: number
+      count: number
+      isAlert: boolean
+      recordedAt: string
+    }
+  >()
+
+  for (const point of mapped) {
+    const ts = Date.parse(point.recorded_at)
+    const bucketKey = Number.isFinite(ts)
+      ? Math.floor(ts / bucketMs) * bucketMs
+      : point.id
+    const existing = buckets.get(bucketKey)
+    if (existing) {
+      existing.id = point.id
+      existing.tempSum += point.temperature
+      existing.humSum += point.humidity
+      existing.count += 1
+      existing.isAlert = existing.isAlert || point.is_alert
+      existing.recordedAt = point.recorded_at
+    } else {
+      buckets.set(bucketKey, {
+        id: point.id,
+        tempSum: point.temperature,
+        humSum: point.humidity,
+        count: 1,
+        isAlert: point.is_alert,
+        recordedAt: point.recorded_at,
+      })
+    }
+  }
+
+  const series: TelemetryPoint[] = Array.from(buckets.values()).map((b) => ({
+    id: b.id,
+    temperature: Math.round((b.tempSum / b.count) * 10) / 10,
+    humidity: Math.round((b.humSum / b.count) * 10) / 10,
+    is_alert: b.isAlert,
+    recorded_at: b.recordedAt,
+  }))
+
+  // Keep the latest point exact so the chart right edge matches the live KPI gauge
+  const latestRaw = mapped[mapped.length - 1]
+  if (series.length > 0) {
+    series[series.length - 1] = latestRaw
+  }
+
+  return series
+}
+
 export function getDashboardSnapshot(): DashboardSnapshot {
   const db = getDb()
   const nowMs = Date.now()
@@ -2092,17 +2187,16 @@ export function getDashboardSnapshot(): DashboardSnapshot {
   const rawDevice = refreshModeExpiry(nowMs)
   const device = mapDeviceState(rawDevice, nowMs)
 
-  const telemetryRows = db
+  const allTelemetryRows = db
     .prepare(
       `SELECT id, temperature, humidity, is_alert, recorded_at
        FROM telemetry
-       ORDER BY id DESC
-       LIMIT 30`
+       ORDER BY id ASC`
     )
     .all() as unknown as RawTelemetryRow[]
 
-  const telemetry: TelemetryPoint[] = telemetryRows
-    .reverse()
+  const telemetry: TelemetryPoint[] = allTelemetryRows
+    .slice(-30)
     .map((row) => ({
       id: row.id,
       temperature: row.temperature,
@@ -2110,6 +2204,8 @@ export function getDashboardSnapshot(): DashboardSnapshot {
       is_alert: Boolean(row.is_alert),
       recorded_at: row.recorded_at,
     }))
+
+  const telemetry_chart = buildChartTelemetrySeries(allTelemetryRows)
 
   const rawLoans = db
     .prepare(
@@ -2200,6 +2296,7 @@ export function getDashboardSnapshot(): DashboardSnapshot {
     },
     device,
     telemetry,
+    telemetry_chart,
     loans,
     members,
     books,
