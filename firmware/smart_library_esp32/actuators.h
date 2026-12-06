@@ -23,6 +23,9 @@ namespace Actuators {
   // Memicu pola LED umpan balik transaksi sementara (otomatis selesai setelah durasi)
   void showTransactionLed(LedPattern pattern, uint32_t nowMs);
 
+  // Mengecek apakah buzzer sedang dalam fase bunyi pendek kritis (agar I2C OLED tidak menahan durasi bunyi)
+  bool isBuzzerPulseActive(uint32_t nowMs, const SystemState& state);
+
   // Dipanggil di setiap iterasi loop() untuk memperbarui output Buzzer & LED
   void update(uint32_t nowMs, const SystemState& state);
 }

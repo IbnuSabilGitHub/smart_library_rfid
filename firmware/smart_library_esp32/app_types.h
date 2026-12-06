@@ -46,6 +46,15 @@ enum class ScanAction : uint8_t {
   SESSION_CANCELLED
 };
 
+enum class OledIcon : uint8_t {
+  NONE = 0,
+  INFO,
+  WAIT,
+  SUCCESS,
+  WARNING,
+  ERROR
+};
+
 // Metadata fisik kartu/tag yang terbaca dari modul RFID-RC522 (UID + SAK)
 struct RfidTagInfo {
   char    uidHex[24];
@@ -56,6 +65,7 @@ struct RfidTagInfo {
 
 // Hasil sinkronisasi berkala dari GET /api/device/sync
 struct SyncPayload {
+  bool               authError;
   DeviceMode         mode;
   RegistrationTarget registrationTarget;
   bool               muteAlarm;
@@ -68,6 +78,7 @@ struct SyncPayload {
 // Hasil pemrosesan kartu/tag dari POST /api/device/scan
 struct ScanResult {
   bool          httpOk;
+  bool          authError;
   bool          transactionOk;
   ScanAction    action;
   char          activeMemberUid[24];
@@ -93,6 +104,7 @@ struct SystemState {
   bool  dhtValid         = false;
   bool  wifiConnected    = false;
   bool  serverReachable  = false;
+  bool  authError        = false;
   bool  usingPlaceholderSecrets = false;
 
   // Pembacaan sensor lingkungan terakhir
@@ -107,6 +119,15 @@ struct SystemState {
   bool       envAlertActive    = false;
   bool       muteAlarm         = false;
 
+  // Informasi jadwal coba ulang koneksi Wi-Fi / sinkronisasi server saat offline
+  uint32_t nextRetryAtMs   = 0;
+  uint32_t retryPeriodMs   = 0;
+
+  // Perangkat hanya boleh operasional bila Wi-Fi DAN server website sama-sama terhubung & tersinkron
+  bool isOperational() const {
+    return wifiConnected && serverReachable;
+  }
+
   // Sesi peminjaman aktif (setelah tap e-KTP valid, menunggu tap buku <= 15 dtk)
   bool     hasActiveSession      = false;
   char     activeMemberUid[24]   = {0};
@@ -115,10 +136,17 @@ struct SystemState {
 
   // Pesan umpan balik sementara di layar OLED (tampil selama FEEDBACK_DISPLAY_MS)
   bool     hasFeedbackMessage    = false;
+  OledIcon feedbackIcon          = OledIcon::INFO;
   char     feedbackTitle[24]     = {0};
   char     feedbackDetail[24]    = {0};
+  uint32_t feedbackStartedAtMs   = 0;
   uint32_t feedbackExpiresAtMs   = 0;
 };
+
+// Selisih waktu aman terhadap wraparound millis() (~49,7 hari)
+inline int32_t msUntil(uint32_t targetMs, uint32_t nowMs) {
+  return static_cast<int32_t>(targetMs - nowMs);
+}
 
 // Helper konversi string dari JSON API ke enum internal
 BuzzerPattern parseBuzzerPattern(const char* raw);
