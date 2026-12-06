@@ -38,7 +38,11 @@ export function OledPreview({
   const oledLineTop = `UMKT LIB  ${device.online ? "WIFI:OK" : "OFFLINE"}`
   const oledModeLine =
     device.mode === "REGISTRASI"
-      ? `MODE:REGISTRASI (${device.mode_remaining_seconds}s)`
+      ? device.registration_target === "MEMBER"
+        ? `REG:KTP (${device.mode_remaining_seconds}s)`
+        : device.registration_target === "BOOK"
+          ? `REG:BUKU (${device.mode_remaining_seconds}s)`
+          : `MODE:REGISTRASI (${device.mode_remaining_seconds}s)`
       : "MODE:TRANSAKSI"
   const oledTitleLine = device.last_oled_title ?? "Siap Memindai"
   const oledDetailLine =

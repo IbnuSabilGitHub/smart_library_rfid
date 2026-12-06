@@ -44,7 +44,7 @@ export default function RootLayout({
         sourceSans3Heading.variable
       )}
     >
-      <body>
+      <body suppressHydrationWarning>
         <ThemeProvider>
           <Toaster>{children}</Toaster>
         </ThemeProvider>

@@ -51,7 +51,8 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import type { DeviceMode } from "@/lib/types"
+
+type DeviceModeOption = "TRANSAKSI" | "REG_MEMBER" | "REG_BOOK"
 
 const TELEGRAM_COMMANDS = [
   {
@@ -80,26 +81,44 @@ export function DeviceView() {
   const [tempOverride, setTempOverride] = React.useState<number | null>(null)
   const [testingBuzzer, setTestingBuzzer] = React.useState(false)
 
-  const humDraft = humOverride ?? device.humidity_threshold
+  const humDraft = Math.min(80, humOverride ?? device.humidity_threshold)
   const tempDraft = tempOverride ?? device.temp_threshold
 
   const thresholdsDirty =
     Math.abs(humDraft - device.humidity_threshold) >= 0.1 ||
     Math.abs(tempDraft - device.temp_threshold) >= 0.1
 
+  const activeModeOption: DeviceModeOption =
+    device.mode === "REGISTRASI"
+      ? device.registration_target === "BOOK"
+        ? "REG_BOOK"
+        : "REG_MEMBER"
+      : "TRANSAKSI"
+
   async function handleModeChange(nextValues: string[]) {
-    const selected = nextValues[0] as DeviceMode | undefined
-    if (!selected || selected === device.mode) {
+    const selected = nextValues[0] as DeviceModeOption | undefined
+    if (!selected || selected === activeModeOption) {
       return
     }
+
+    if (selected === "TRANSAKSI") {
+      await sendDeviceControl(
+        { mode: "TRANSAKSI", registration_target: null },
+        "Mode transaksi diaktifkan",
+        "Perangkat kembali memproses peminjaman dan pengembalian."
+      )
+      return
+    }
+
+    const isMember = selected === "REG_MEMBER"
     await sendDeviceControl(
-      { mode: selected },
-      selected === "REGISTRASI"
-        ? "Mode registrasi aktif (60 detik)"
-        : "Mode transaksi diaktifkan",
-      selected === "REGISTRASI"
-        ? "Tempelkan e-KTP atau stiker buku pada pembaca PN532."
-        : "Perangkat kembali memproses peminjaman dan pengembalian."
+      { mode: "REGISTRASI", registration_target: isMember ? "MEMBER" : "BOOK" },
+      isMember
+        ? "Mode registrasi e-KTP aktif (60 detik)"
+        : "Mode registrasi buku aktif (60 detik)",
+      isMember
+        ? "Tempelkan kartu e-KTP anggota pada pembaca RFID-RC522."
+        : "Tempelkan stiker RFID buku pada pembaca RFID-RC522."
     )
   }
 
@@ -240,16 +259,19 @@ export function DeviceView() {
                 <ToggleGroup
                   variant="outline"
                   spacing={0}
-                  value={[device.mode]}
+                  value={[activeModeOption]}
                   onValueChange={handleModeChange}
                   disabled={isControlling}
                   className="w-full"
                 >
                   <ToggleGroupItem value="TRANSAKSI" className="flex-1">
-                    Mode transaksi
+                    Transaksi
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="REGISTRASI" className="flex-1">
-                    Mode registrasi
+                  <ToggleGroupItem value="REG_MEMBER" className="flex-1">
+                    Reg. e-KTP
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="REG_BOOK" className="flex-1">
+                    Reg. Buku
                   </ToggleGroupItem>
                 </ToggleGroup>
                 <FieldDescription>
@@ -318,7 +340,7 @@ export function DeviceView() {
                       id="device-humidity-threshold"
                       type="number"
                       min={30}
-                      max={95}
+                      max={80}
                       step={1}
                       value={humDraft}
                       onChange={(e) => {
@@ -332,7 +354,7 @@ export function DeviceView() {
                   </div>
                   <Slider
                     min={30}
-                    max={95}
+                    max={80}
                     step={1}
                     value={Number.isFinite(humDraft) ? humDraft : 70}
                     onValueChange={(next) => {
@@ -341,6 +363,7 @@ export function DeviceView() {
                     aria-label="Ambang batas kelembapan"
                   />
                   <FieldDescription>
+                    Rentang ukur sensor DHT11 adalah 20–80% RH (batas maks. 80%).
                     Histeresis pemulihan otomatis sebesar -2% RH sebelum status
                     kembali normal.
                   </FieldDescription>

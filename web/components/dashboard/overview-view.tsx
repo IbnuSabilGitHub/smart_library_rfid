@@ -51,7 +51,9 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import type { ActivityCategory, DeviceMode } from "@/lib/types"
+import type { ActivityCategory } from "@/lib/types"
+
+type QuickModeOption = "TRANSAKSI" | "REG_MEMBER" | "REG_BOOK"
 
 const TelemetryChart = dynamic(
   () =>
@@ -227,7 +229,11 @@ export function OverviewView() {
                   }
                 >
                   {device.mode === "REGISTRASI"
-                    ? `Registrasi (${device.mode_remaining_seconds} dtk)`
+                    ? device.registration_target === "MEMBER"
+                      ? `Reg. e-KTP (${device.mode_remaining_seconds} dtk)`
+                      : device.registration_target === "BOOK"
+                        ? `Reg. Buku (${device.mode_remaining_seconds} dtk)`
+                        : `Registrasi (${device.mode_remaining_seconds} dtk)`
                     : "Transaksi"}
                 </Badge>
               </div>
@@ -284,27 +290,53 @@ export function OverviewView() {
               <ToggleGroup
                 variant="outline"
                 spacing={0}
-                value={[device.mode]}
+                value={[
+                  device.mode === "REGISTRASI"
+                    ? device.registration_target === "BOOK"
+                      ? "REG_BOOK"
+                      : "REG_MEMBER"
+                    : "TRANSAKSI",
+                ]}
                 disabled={isControlling}
                 className="w-full"
                 onValueChange={(nextValues) => {
-                  const selected = nextValues[0] as DeviceMode | undefined
-                  if (!selected || selected === device.mode) {
+                  const selected = nextValues[0] as QuickModeOption | undefined
+                  const currentOption: QuickModeOption =
+                    device.mode === "REGISTRASI"
+                      ? device.registration_target === "BOOK"
+                        ? "REG_BOOK"
+                        : "REG_MEMBER"
+                      : "TRANSAKSI"
+                  if (!selected || selected === currentOption) {
                     return
                   }
+                  if (selected === "TRANSAKSI") {
+                    void sendDeviceControl(
+                      { mode: "TRANSAKSI", registration_target: null },
+                      "Mode transaksi diaktifkan"
+                    )
+                    return
+                  }
+                  const isMember = selected === "REG_MEMBER"
                   void sendDeviceControl(
-                    { mode: selected },
-                    selected === "REGISTRASI"
-                      ? "Mode registrasi aktif (60 detik)"
-                      : "Mode transaksi diaktifkan"
+                    {
+                      mode: "REGISTRASI",
+                      registration_target: isMember ? "MEMBER" : "BOOK",
+                    },
+                    isMember
+                      ? "Mode registrasi e-KTP aktif (60 detik)"
+                      : "Mode registrasi buku aktif (60 detik)"
                   )
                 }}
               >
                 <ToggleGroupItem value="TRANSAKSI" className="flex-1">
                   Transaksi
                 </ToggleGroupItem>
-                <ToggleGroupItem value="REGISTRASI" className="flex-1">
-                  Registrasi
+                <ToggleGroupItem value="REG_MEMBER" className="flex-1">
+                  Reg. e-KTP
+                </ToggleGroupItem>
+                <ToggleGroupItem value="REG_BOOK" className="flex-1">
+                  Reg. Buku
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
@@ -447,7 +479,7 @@ export function OverviewView() {
                   </EmptyMedia>
                   <EmptyTitle>Belum ada aktivitas tercatat</EmptyTitle>
                   <EmptyDescription>
-                    Tempelkan e-KTP atau tag buku pada modul PN532 untuk melihat
+                    Tempelkan e-KTP atau tag buku pada modul RFID-RC522 untuk melihat
                     log transaksi secara langsung.
                   </EmptyDescription>
                 </EmptyHeader>

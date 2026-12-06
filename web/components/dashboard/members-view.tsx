@@ -66,9 +66,14 @@ import type { MemberRecord } from "@/lib/types"
 
 export function MembersView() {
   const { snapshot, refreshNow, subscribeRegScan } = useDashboard()
-  const { members } = snapshot
+  const { members, device } = snapshot
+  const maxActiveLoans = device.max_active_loans
 
-  const [memberUid, setMemberUid] = React.useState("")
+  const memberUid =
+    snapshot.device.reg_captured_target === "MEMBER" &&
+    snapshot.device.reg_captured_uid
+      ? snapshot.device.reg_captured_uid
+      : ""
   const [memberName, setMemberName] = React.useState("")
   const [memberNim, setMemberNim] = React.useState("")
   const [memberError, setMemberError] = React.useState<string | null>(null)
@@ -77,13 +82,45 @@ export function MembersView() {
   const [deletingId, setDeletingId] = React.useState<number | null>(null)
 
   React.useEffect(() => {
-    return subscribeRegScan((uid) => {
-      setMemberUid(uid)
+    return subscribeRegScan((scan) => {
+      if (scan.registrationTarget && scan.registrationTarget !== "MEMBER") {
+        return
+      }
+
+      if (scan.tagType && scan.tagType !== "EKTP") {
+        const sakInfo = scan.sak ? ` (SAK ${scan.sak})` : ""
+        const msg =
+          scan.tagType === "STICKER"
+            ? `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai Stiker Buku${sakInfo}, bukan kartu e-KTP. Daftarkan melalui menu Manajemen Buku.`
+            : `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai kartu/tag non-standar${sakInfo}, bukan e-KTP 7-byte (SAK 0x20).`
+        setMemberError(msg)
+        toast.add({
+          type: "error",
+          title:
+            scan.tagType === "STICKER"
+              ? "Jenis tag tidak cocok (Stiker Buku)"
+              : "Tag non-standar ditolak",
+          description: msg,
+        })
+        return
+      }
+
+      if (scan.action === "DENIED") {
+        const msg = `UID ${formatUidSpaced(scan.uid)} sudah terdaftar (${scan.oledDetail ?? "data sudah ada"}). Gunakan kartu e-KTP yang belum terdaftar.`
+        setMemberError(msg)
+        toast.add({
+          type: "error",
+          title: "UID sudah terdaftar",
+          description: msg,
+        })
+        return
+      }
+
       setMemberError(null)
       toast.add({
         type: "info",
-        title: "UID e-KTP tertangkap dari PN532",
-        description: `${formatUidSpaced(uid)} otomatis dimasukkan ke formulir anggota.`,
+        title: "UID e-KTP tertangkap dari RFID-RC522",
+        description: `${formatUidSpaced(scan.uid)} otomatis dimasukkan ke formulir anggota.`,
       })
     })
   }, [subscribeRegScan])
@@ -119,7 +156,6 @@ export function MembersView() {
         title: "Anggota berhasil disimpan",
         description: `${data.member?.nama} (${data.member?.nim}) siap meminjam buku.`,
       })
-      setMemberUid("")
       setMemberName("")
       setMemberNim("")
       await refreshNow(false)
@@ -181,10 +217,7 @@ export function MembersView() {
     <div className="flex flex-col gap-6">
       <UidCaptureBar
         targetLabel="kartu e-KTP mahasiswa"
-        onUseUid={(uid) => {
-          setMemberUid(uid)
-          setMemberError(null)
-        }}
+        expectedTagType="EKTP"
       />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -206,16 +239,16 @@ export function MembersView() {
                   <FieldLabel htmlFor="member-uid-input">UID e-KTP</FieldLabel>
                   <Input
                     id="member-uid-input"
-                    placeholder="Contoh: 04A1B2C3D4E5F6"
-                    className="font-mono uppercase placeholder:normal-case"
+                    placeholder="Wajib scan e-KTP pada RFID-RC522"
+                    className="cursor-not-allowed bg-muted/40 font-mono uppercase placeholder:normal-case"
                     value={memberUid}
-                    onChange={(e) => setMemberUid(e.target.value)}
+                    readOnly
                     aria-invalid={Boolean(memberError)}
                     required
                   />
                   <FieldDescription>
-                    4–20 digit heksadesimal (spasi atau titik dua dihapus
-                    otomatis).
+                    Terisi otomatis setelah scan e-KTP pada Mode Registrasi
+                    e-KTP (input manual dinonaktifkan).
                   </FieldDescription>
                 </Field>
 
@@ -249,7 +282,7 @@ export function MembersView() {
               </FieldGroup>
 
               <div className="flex justify-end pt-2">
-                <Button type="submit" disabled={savingMember}>
+                <Button type="submit" disabled={savingMember || !memberUid}>
                   {savingMember ? (
                     <Spinner data-icon="inline-start" />
                   ) : (
@@ -266,7 +299,7 @@ export function MembersView() {
           <CardHeader>
             <CardTitle>Daftar anggota ({members.length})</CardTitle>
             <CardDescription>
-              Batas kuota aktif maksimal 2 buku per mahasiswa
+              Batas kuota aktif maksimal {maxActiveLoans} buku per mahasiswa
             </CardDescription>
             <CardAction>
               <InputGroup className="w-48 sm:w-56">
@@ -325,14 +358,14 @@ export function MembersView() {
                         <TableCell>
                           <Badge
                             variant={
-                              member.active_loan_count >= 2
+                              member.active_loan_count >= maxActiveLoans
                                 ? "destructive"
                                 : member.active_loan_count > 0
                                   ? "default"
                                   : "secondary"
                             }
                           >
-                            {member.active_loan_count}/2 aktif
+                            {member.active_loan_count}/{maxActiveLoans} aktif
                           </Badge>
                         </TableCell>
                         <TableCell className="text-right">

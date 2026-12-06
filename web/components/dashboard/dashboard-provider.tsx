@@ -3,9 +3,24 @@
 import * as React from "react"
 
 import { toast } from "@/components/ui/toast"
-import type { DashboardSnapshot } from "@/lib/types"
+import type {
+  DashboardSnapshot,
+  RegistrationTarget,
+  RfidTagType,
+  ScanAction,
+} from "@/lib/types"
 
-type RegScanListener = (uid: string) => void
+export interface RegScanEvent {
+  uid: string
+  tagType: RfidTagType | null
+  sak: string | null
+  action: ScanAction | null
+  oledTitle: string | null
+  oledDetail: string | null
+  registrationTarget: RegistrationTarget | null
+}
+
+type RegScanListener = (event: RegScanEvent) => void
 
 interface DashboardContextValue {
   snapshot: DashboardSnapshot
@@ -53,7 +68,16 @@ export function DashboardProvider({
     if (scanAt && scanAt !== lastHandledScanRef.current) {
       lastHandledScanRef.current = scanAt
       if (next.device.mode === "REGISTRASI" && scanUid) {
-        listenersRef.current.forEach((listener) => listener(scanUid))
+        const event: RegScanEvent = {
+          uid: scanUid,
+          tagType: next.device.last_scanned_tag_type,
+          sak: next.device.last_scanned_sak,
+          action: next.device.last_scan_action,
+          oledTitle: next.device.last_oled_title,
+          oledDetail: next.device.last_oled_detail,
+          registrationTarget: next.device.registration_target,
+        }
+        listenersRef.current.forEach((listener) => listener(event))
       }
     }
   }, [])

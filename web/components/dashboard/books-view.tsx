@@ -51,6 +51,13 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui/input-group"
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import {
   Table,
@@ -66,11 +73,31 @@ import type { BookRecord } from "@/lib/types"
 
 type BookFilter = "SEMUA" | "TERSEDIA" | "DIPINJAM"
 
+const DEFAULT_RACK_PRESETS = [
+  { code: "RAK-TI", label: "Teknologi & Komputer" },
+  { code: "RAK-AGAMA", label: "Agama" },
+  { code: "RAK-MANGA", label: "Manga & Komik" },
+  { code: "RAK-SAINS", label: "Sains" },
+  { code: "RAK-NOVEL", label: "Novel & Fiksi" },
+  { code: "RAK-UMUM", label: "Umum" },
+] as const
+
+interface RackOption {
+  code: string
+  label: string
+  count: number
+  presetIndex: number
+}
+
 export function BooksView() {
   const { snapshot, refreshNow, subscribeRegScan } = useDashboard()
   const { books } = snapshot
 
-  const [bookUid, setBookUid] = React.useState("")
+  const bookUid =
+    snapshot.device.reg_captured_target === "BOOK" &&
+    snapshot.device.reg_captured_uid
+      ? snapshot.device.reg_captured_uid
+      : ""
   const [bookTitle, setBookTitle] = React.useState("")
   const [bookRack, setBookRack] = React.useState("")
   const [bookError, setBookError] = React.useState<string | null>(null)
@@ -78,15 +105,109 @@ export function BooksView() {
   const [statusFilter, setStatusFilter] = React.useState<BookFilter>("SEMUA")
   const [bookSearch, setBookSearch] = React.useState("")
   const [deletingId, setDeletingId] = React.useState<number | null>(null)
+  const [rackSheetOpen, setRackSheetOpen] = React.useState(false)
+  const [rackSheetSearch, setRackSheetSearch] = React.useState("")
+
+  const rackOptions = React.useMemo<RackOption[]>(() => {
+    const rackMap = new Map<string, RackOption>()
+
+    DEFAULT_RACK_PRESETS.forEach((preset, idx) => {
+      rackMap.set(preset.code, {
+        code: preset.code,
+        label: preset.label,
+        count: 0,
+        presetIndex: idx,
+      })
+    })
+
+    for (const book of books) {
+      const code = book.kode_rak.trim().toUpperCase()
+      if (!code) {
+        continue
+      }
+      const existing = rackMap.get(code)
+      if (existing) {
+        existing.count += 1
+      } else {
+        rackMap.set(code, {
+          code,
+          label: "Kategori kustom",
+          count: 1,
+          presetIndex: Number.MAX_SAFE_INTEGER,
+        })
+      }
+    }
+
+    return Array.from(rackMap.values()).sort((a, b) => {
+      if (b.count !== a.count) {
+        return b.count - a.count
+      }
+      if (a.presetIndex !== b.presetIndex) {
+        return a.presetIndex - b.presetIndex
+      }
+      return a.code.localeCompare(b.code)
+    })
+  }, [books])
+
+  const topRackOptions = rackOptions.slice(0, 5)
+  const normalizedRackQuery = rackSheetSearch.trim().toUpperCase()
+  const filteredSheetRacks = rackOptions.filter(
+    (item) =>
+      !normalizedRackQuery ||
+      item.code.includes(normalizedRackQuery) ||
+      item.label.toUpperCase().includes(normalizedRackQuery)
+  )
+  const hasExactRackMatch =
+    Boolean(normalizedRackQuery) &&
+    rackOptions.some((item) => item.code === normalizedRackQuery)
+
+  function selectRack(code: string) {
+    setBookRack(code)
+    setBookError(null)
+    setRackSheetOpen(false)
+    setRackSheetSearch("")
+  }
 
   React.useEffect(() => {
-    return subscribeRegScan((uid) => {
-      setBookUid(uid)
+    return subscribeRegScan((scan) => {
+      if (scan.registrationTarget && scan.registrationTarget !== "BOOK") {
+        return
+      }
+
+      if (scan.tagType && scan.tagType !== "STICKER") {
+        const sakInfo = scan.sak ? ` (SAK ${scan.sak})` : ""
+        const msg =
+          scan.tagType === "EKTP"
+            ? `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai kartu e-KTP${sakInfo}, bukan Stiker Buku. Daftarkan melalui menu Manajemen Anggota.`
+            : `Tag ${formatUidSpaced(scan.uid)} terdeteksi sebagai kartu/tag non-standar${sakInfo}, bukan Stiker Buku NTAG 7-byte (SAK 0x00).`
+        setBookError(msg)
+        toast.add({
+          type: "error",
+          title:
+            scan.tagType === "EKTP"
+              ? "Jenis tag tidak cocok (e-KTP)"
+              : "Tag non-standar ditolak",
+          description: msg,
+        })
+        return
+      }
+
+      if (scan.action === "DENIED") {
+        const msg = `UID ${formatUidSpaced(scan.uid)} sudah terdaftar (${scan.oledDetail ?? "data sudah ada"}). Gunakan stiker RFID yang belum terdaftar.`
+        setBookError(msg)
+        toast.add({
+          type: "error",
+          title: "UID sudah terdaftar",
+          description: msg,
+        })
+        return
+      }
+
       setBookError(null)
       toast.add({
         type: "info",
-        title: "UID tag buku tertangkap dari PN532",
-        description: `${formatUidSpaced(uid)} otomatis dimasukkan ke formulir buku.`,
+        title: "UID tag buku tertangkap dari RFID-RC522",
+        description: `${formatUidSpaced(scan.uid)} otomatis dimasukkan ke formulir buku.`,
       })
     })
   }, [subscribeRegScan])
@@ -122,7 +243,6 @@ export function BooksView() {
         title: "Buku berhasil ditambahkan",
         description: `"${data.book?.judul}" (${data.book?.kode_rak}) berstatus TERSEDIA.`,
       })
-      setBookUid("")
       setBookTitle("")
       setBookRack("")
       await refreshNow(false)
@@ -187,10 +307,7 @@ export function BooksView() {
     <div className="flex flex-col gap-6">
       <UidCaptureBar
         targetLabel="stiker RFID buku"
-        onUseUid={(uid) => {
-          setBookUid(uid)
-          setBookError(null)
-        }}
+        expectedTagType="STICKER"
       />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -212,15 +329,16 @@ export function BooksView() {
                   <FieldLabel htmlFor="book-uid-input">UID tag buku</FieldLabel>
                   <Input
                     id="book-uid-input"
-                    placeholder="Contoh: A1B2C3D4"
-                    className="font-mono uppercase placeholder:normal-case"
+                    placeholder="Wajib scan stiker buku pada RFID-RC522"
+                    className="cursor-not-allowed bg-muted/40 font-mono uppercase placeholder:normal-case"
                     value={bookUid}
-                    onChange={(e) => setBookUid(e.target.value)}
+                    readOnly
                     aria-invalid={Boolean(bookError)}
                     required
                   />
                   <FieldDescription>
-                    UID unik tag MIFARE/NTAG pada sampul dalam buku.
+                    Terisi otomatis setelah scan stiker NTAG 7-byte pada Mode
+                    Registrasi Buku (input manual dinonaktifkan).
                   </FieldDescription>
                 </Field>
 
@@ -240,19 +358,67 @@ export function BooksView() {
                   <FieldLabel htmlFor="book-rack-input">Kode rak</FieldLabel>
                   <Input
                     id="book-rack-input"
-                    placeholder="Contoh: RAK-TI-01"
+                    list="book-rack-suggestions"
+                    placeholder="Contoh: RAK-TI"
                     className="font-mono uppercase placeholder:normal-case"
                     value={bookRack}
                     onChange={(e) => setBookRack(e.target.value)}
                     aria-invalid={Boolean(bookError)}
                     required
                   />
+                  <datalist id="book-rack-suggestions">
+                    {rackOptions.map((item) => (
+                      <option
+                        key={item.code}
+                        value={item.code}
+                        label={item.label}
+                      />
+                    ))}
+                  </datalist>
+                  <FieldDescription>
+                    Top 5 kategori terbanyak di database tampil sebagai tombol
+                    cepat. Ketik manual atau buka Semua rak untuk kategori lain.
+                  </FieldDescription>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {topRackOptions.map((item) => (
+                      <Button
+                        key={item.code}
+                        type="button"
+                        size="sm"
+                        variant={
+                          bookRack.trim().toUpperCase() === item.code
+                            ? "default"
+                            : "outline"
+                        }
+                        className="h-7 px-2 font-mono text-xs"
+                        title={`${item.label} (${item.count} buku)`}
+                        onClick={() => selectRack(item.code)}
+                      >
+                        {item.code}
+                        {item.count > 0 ? (
+                          <span className="ml-1 text-[10px] opacity-75 tabular-nums">
+                            ({item.count})
+                          </span>
+                        ) : null}
+                      </Button>
+                    ))}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setRackSheetOpen(true)}
+                    >
+                      <MagnifyingGlassIcon data-icon="inline-start" />
+                      Semua rak ({rackOptions.length})
+                    </Button>
+                  </div>
                   {bookError ? <FieldError>{bookError}</FieldError> : null}
                 </Field>
               </FieldGroup>
 
               <div className="flex justify-end pt-2">
-                <Button type="submit" disabled={savingBook}>
+                <Button type="submit" disabled={savingBook || !bookUid}>
                   {savingBook ? (
                     <Spinner data-icon="inline-start" />
                   ) : (
@@ -403,6 +569,81 @@ export function BooksView() {
           </CardContent>
         </Card>
       </div>
+
+      <Sheet open={rackSheetOpen} onOpenChange={setRackSheetOpen}>
+        <SheetContent side="right" className="flex flex-col gap-0 p-0">
+          <SheetHeader className="border-b border-border">
+            <SheetTitle>Pilih kategori rak ({rackOptions.length})</SheetTitle>
+            <SheetDescription>
+              Diurutkan dari kategori buku terbanyak di database. Anda juga
+              bisa membuat kode rak baru.
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex flex-1 flex-col gap-3 overflow-hidden p-4">
+            <InputGroup>
+              <InputGroupAddon>
+                <MagnifyingGlassIcon />
+              </InputGroupAddon>
+              <InputGroupInput
+                type="search"
+                placeholder="Cari kode rak atau ketik rak baru..."
+                value={rackSheetSearch}
+                onChange={(e) => setRackSheetSearch(e.target.value)}
+              />
+            </InputGroup>
+
+            {normalizedRackQuery.length >= 2 && !hasExactRackMatch ? (
+              <Button
+                type="button"
+                variant="outline"
+                className="justify-start font-mono"
+                onClick={() => selectRack(normalizedRackQuery)}
+              >
+                <PlusIcon data-icon="inline-start" />
+                Gunakan rak baru &ldquo;{normalizedRackQuery}&rdquo;
+              </Button>
+            ) : null}
+
+            <div className="flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {filteredSheetRacks.length === 0 ? (
+                <p className="py-6 text-center text-xs text-muted-foreground">
+                  Tidak ada rak yang cocok. Tekan tombol di atas untuk membuat
+                  rak baru.
+                </p>
+              ) : (
+                filteredSheetRacks.map((item) => {
+                  const isActive =
+                    bookRack.trim().toUpperCase() === item.code
+                  return (
+                    <button
+                      key={item.code}
+                      type="button"
+                      onClick={() => selectRack(item.code)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors ${
+                        isActive
+                          ? "border-primary bg-primary/10"
+                          : "border-border hover:bg-muted/50"
+                      }`}
+                    >
+                      <div className="flex flex-col gap-0.5">
+                        <span className="font-mono text-sm font-semibold">
+                          {item.code}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {item.label}
+                        </span>
+                      </div>
+                      <Badge variant="secondary" className="tabular-nums">
+                        {item.count} buku
+                      </Badge>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   )
 }

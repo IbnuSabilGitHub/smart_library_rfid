@@ -46,7 +46,11 @@ export function AppSidebar() {
   const deviceBadge = device.env_alert_active
     ? "Bahaya"
     : device.mode === "REGISTRASI"
-      ? "Reg"
+      ? device.registration_target === "MEMBER"
+        ? "Reg KTP"
+        : device.registration_target === "BOOK"
+          ? "Reg Buku"
+          : "Reg"
       : undefined
 
   const navGroups = [
