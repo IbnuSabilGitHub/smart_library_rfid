@@ -11,12 +11,12 @@ Setiap file memiliki satu tanggung jawab spesifik dan otomatis tampil sebagai *t
 | File | Tanggung Jawab |
 |---|---|
 | `smart_library_esp32.ino` | Entry point utama (`setup()` & `loop()`) yang mengoordinasikan alur sistem sesuai Flowchart Soal 5 |
-| `config.h` | Konstanta terpusat: pemetaan pin GPIO (SPI RC522, I2C OLED `100 kHz`, DHT11, aktuator), interval waktu, dan *default threshold* |
+| `config.h` | Konstanta terpusat: pemetaan pin GPIO (SPI RC522, I2C OLED `400 kHz`, DHT11, aktuator), interval waktu, dan *default threshold* |
 | `secrets.example.h` | Template kredensial Wi-Fi, URL server Next.js, dan `DEVICE_API_KEY` (salin menjadi `secrets.h`) |
 | `app_types.h` / `app_types.cpp` | Definisi `enum`, `struct`, dan `SystemState` yang selaras dengan `web/lib/types.ts` |
 | `actuators.h` / `actuators.cpp` | Sequencer pola bunyi **Active Buzzer** & kedipan **LED Hijau/Merah** tanpa `delay()` pemblokir |
-| `sensors.h` / `sensors.cpp` | Pembacaan UID 4–7 byte **RFID-RC522 (SPI)** (+ *debounce* 3 detik & `RxGain_max`), **I2C Scanner** OLED, serta bacaan **DHT11** & evaluasi histeresis lokal |
-| `display_oled.h` / `display_oled.cpp` | Tata letak 3 zona pada layar **OLED 0.96" SSD1306 (`128x64`)** termasuk hitung mundur sesi pinjam `15 detik` |
+| `sensors.h` / `sensors.cpp` | Pembacaan UID 4–7 byte **RFID-RC522 (SPI)** (*debounce* 3 detik, gain adaptif `38/48/33 dB`, `verifyRfidHealth`), **I2C Scanner** OLED, serta bacaan **DHT11** & evaluasi histeresis lokal |
+| `display_oled.h` / `display_oled.cpp` | Antarmuka adaptif berbasis emoji pada layar **OLED 0.96" SSD1306 (`128x64`)** (animasi boot, marquee teks, & hitung mundur sesi pinjam `15 detik`) |
 | `api_client.h` / `api_client.cpp` | Auto-reconnect Wi-Fi non-blocking & klien HTTP REST (`GET /sync`, `POST /telemetry`, `POST /scan`) dengan header `X-API-Key` |
 
 ---
@@ -36,7 +36,7 @@ Setiap file memiliki satu tanggung jawab spesifik dan otomatis tampil sebagai *t
 | | `RST` | `GPIO 4` | Reset hardware RC522 |
 | | `IRQ` | *(Tidak dipakai / `NC`)* | Biarkan kosong |
 | **OLED 0.96" I2C** | `VCC` / `GND` | `3V3` / `GND` | Alamat I2C `0x3C` (cek urutan label PCB OLED!) |
-| | `SDA` / `SCL` | `GPIO 27` / `GPIO 14` | Bus I2C `100 kHz` sisi kiri ESP32 (hindari `GPIO 12` & `GPIO 34–39`) |
+| | `SDA` / `SCL` | `GPIO 27` / `GPIO 14` | Bus I2C Fast Mode `400 kHz` sisi kiri ESP32 (hindari `GPIO 12` & `GPIO 34–39`) |
 | **Sensor DHT11** | `VCC` / `DATA` / `GND` | `3V3` / `GPIO 33` / `GND` | Tambah resistor pull-up `10 kΩ` bila 4-pin polos |
 | **Active Buzzer 2-Pin** | `Kaki Panjang (+)` / `Kaki Pendek (-)` | `GPIO 32` / `GND` | Gunakan R seri `100 Ω` (aman untuk pin) atau transistor NPN + R `1 kΩ` |
 | **LED Hijau** | `Anoda (+)` -> R `220 Ω` | `GPIO 26` / `GND` | Katoda (`-`) ke `GND` |
@@ -103,4 +103,4 @@ arduino-cli upload -p COM3 --fqbn esp32:esp32:esp32 firmware/smart_library_esp32
 ## Catatan Penyesuaian Perangkat Keras Fisik
 
 - **Buzzer 2-Pin (Aktif vs Pasif) pada `GPIO 32`:** Secara default firmware mengatur `BUZZER_IS_PASSIVE = false` (untuk Active Buzzer 2-pin yang langsung berbunyi saat diberi `3.3 V`). Jika saat diuji buzzer 2-pin hanya terdengar bunyi *klik* pelan (tipe Passive Buzzer), ubah `BUZZER_IS_PASSIVE` di `config.h` menjadi `true` agar firmware membangkitkan nada lewat `tone()`.
-- **Pembacaan e-KTP pada RFID-RC522:** Firmware sudah mengaktifkan `RxGain_max` (`48 dB`) secara otomatis. Karena chip e-KTP memiliki antena tipis dan sensitif jarak, tempelkan e-KTP rata menempel langsung pada area kumparan antena RC522 selama ~0,5 detik hingga buzzer berbunyi.
+- **Pembacaan e-KTP & Stiker RFID pada RC522:** Firmware menahan RC522 dalam mode *hard power-down* selama kalibrasi Wi-Fi (`11 dBm`) untuk mencegah *brownout* pada rel `3.3V`, lalu menerapkan rotasi gain antena adaptif (`38 dB` → `48 dB` → `33 dB`) dan `PICC_WakeupA` agar tag e-KTP maupun stiker tipis lebih stabil terbaca. Tempelkan kartu/stiker rata pada area kumparan antena RC522 hingga buzzer berbunyi.

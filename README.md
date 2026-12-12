@@ -15,9 +15,9 @@ Sistem ini menggabungkan identifikasi anggota berbasis **UID fisik statis e-KTP 
 - **Sensor 1:** **RFID-RC522 / MFRC522** (13,56 MHz, SPI, **3.3V only**) — pembaca UID e-KTP (SAK bit `0x20`, 7-byte) & stiker RFID buku (SAK `0x00`, 7-byte)
 - **Sensor 2:** **DHT11** (`GPIO 33`) — pemantau suhu & kelembapan ruang penyimpanan buku (interval `5 dtk`)
 - **Aktuator:** **Buzzer 2-Pin** (`GPIO 32`, mendukung Active/Passive via `BUZZER_IS_PASSIVE`) — sinyal transaksi, tes remote, & alarm lingkungan (`>= 70% RH` atau `>= 35°C`, ambang batas dapat diatur dari dashboard)
-- **Display & Indikator:** **OLED 0.96" SSD1306 I2C 128x64 (`0x3C`)** pada `GPIO 27/14` (`100 kHz`, tampilan adaptif berbasis emoji, animasi boot, & status offline) + **LED Merah (`GPIO 25`)** & **LED Hijau (`GPIO 26`)**
+- **Display & Indikator:** **OLED 0.96" SSD1306 I2C 128x64 (`0x3C`)** pada `GPIO 27/14` (`400 kHz`, tampilan adaptif berbasis emoji, animasi boot, & status offline) + **LED Merah (`GPIO 25`)** & **LED Hijau (`GPIO 26`)**
 - **Platform Web:** **Next.js 16 + SQLite (`node:sqlite`, Schema v6)** dengan rute:
-  - `/` (Beranda & Grafik Telemetri), `/sirkulasi` (Peminjaman/Pengembalian/Perpanjangan & Simulasi Overdue), `/anggota` (Data & Pindai e-KTP), `/buku` (Katalog & Pindai Stiker), `/pengaturan` (Kebijakan Pinjam & Ambang Batas Sensor), dan `/teknis` (Diagnostik & Uji Alat + OLED Preview)
+  - `/` (Beranda & Grafik Telemetri), `/peminjaman` (Peminjaman/Pengembalian/Perpanjangan, alias `/sirkulasi`), `/anggota` (Data & Pindai e-KTP), `/buku` (Katalog & Pindai Stiker), `/pengaturan` (Kebijakan Pinjam & Ambang Batas Sensor), dan `/teknis` (Diagnostik, Uji Alat, OLED Preview & Simulasi Overdue)
 - **Notifikasi & Kontrol Jarak Jauh:** **Telegram Bot** (`sendMessage` & Long Polling `getUpdates` untuk perintah `/status`, `/mute`, `/unmute`, `/test`)
 
 ---
@@ -35,7 +35,7 @@ Sistem ini menggabungkan identifikasi anggota berbasis **UID fisik statis e-KTP 
 | RFID-RC522 (`U2`, SPI) | `3.3V` / `GND` | `3V3` / `GND` | **3.3V ONLY** (jangan ke `5V`!) |
 | RFID-RC522 (`U2`, SPI) | `SDA (SS)` / `RST` | `GPIO 23` / `GPIO 4` | Chip Select & Reset |
 | RFID-RC522 (`U2`, SPI) | `SCK` / `MOSI` / `MISO` | `GPIO 19` / `GPIO 18` / `GPIO 5` | SPI via GPIO Matrix |
-| OLED 0.96" I2C (`0x3C`) | `SDA` / `SCL` | `GPIO 27` / `GPIO 14` | I2C `100 kHz` sisi kiri |
+| OLED 0.96" I2C (`0x3C`) | `SDA` / `SCL` | `GPIO 27` / `GPIO 14` | I2C `400 kHz` sisi kiri |
 | DHT11 (`S1`) | `I/O` | `GPIO 33` | Single-wire (`3.3V`) |
 | Buzzer 2-Pin (`BZ1`) | Kaki Panjang (`+`) / Pendek (`-`) | `GPIO 32` / `GND` | Via R `100 Ω` / driver NPN |
 | LED Merah (`R1 220Ω`) | Anoda (`A`) | `GPIO 25` | Indikator gagal / bahaya / offline |
