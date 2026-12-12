@@ -8,8 +8,8 @@
 #include <string.h>
 
 namespace {
-  // Parameter clkDuring & clkAfter diset eksplisit ke 100 kHz agar komunikasi
-  // bus I2C ke OLED tetap stabil saat memakai kabel jumper breadboard.
+  // Parameter clkDuring & clkAfter diset eksplisit mengikuti HardwareConfig::I2C_CLOCK_HZ (400 kHz)
+  // agar render OLED singkat (~24 ms) sehingga polling SPI RC522 tetap responsif.
   Adafruit_SSD1306 oled(
       HardwareConfig::OLED_WIDTH,
       HardwareConfig::OLED_HEIGHT,
@@ -26,7 +26,7 @@ namespace {
   uint32_t lastRenderMs    = 0;
   uint8_t  lastSentBuffer[OLED_BUFFER_BYTES] = {0};
 
-  // Kirim framebuffer ke I2C hanya jika ada piksel yang benar-benar berubah (hemat ~94 ms per frame identik!)
+  // Kirim framebuffer ke I2C hanya jika ada piksel yang benar-benar berubah (hemat ~24 ms per frame identik)
   void flushDisplayIfChanged(bool forceFlush = false) {
     const uint8_t* currentBuf = oled.getBuffer();
     if (!forceFlush && hasSentCache && memcmp(currentBuf, lastSentBuffer, OLED_BUFFER_BYTES) == 0) {
@@ -832,7 +832,7 @@ void update(uint32_t nowMs, SystemState& state, bool forceRedraw) {
     if (nowMs - lastRenderMs < TimingConfig::OLED_REFRESH_MS) {
       return;
     }
-    // Tunda transfer I2C (~94 ms) saat buzzer sedang dalam pulsa bunyi pendek agar durasi bunyi presisi
+    // Tunda transfer I2C (~24 ms) saat buzzer sedang dalam pulsa bunyi pendek agar durasi bunyi presisi
     if (Actuators::isBuzzerPulseActive(nowMs, state)) {
       return;
     }

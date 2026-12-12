@@ -95,9 +95,11 @@ bool hasPlaceholderCredentials() {
 }
 
 bool connectWifiAtBoot(uint32_t maxWaitMs, BootTickCallback onTick) {
+  WiFi.persistent(false);  // Hindari tulis flash NVS saat boot (hemat arus puncak)
+  delay(100);              // Stabilisasi rail 3.3V sebelum kalibrasi radio Wi-Fi
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // Matikan modem sleep agar koneksi HTTP LAN tidak fluktuatif
-  WiFi.setTxPower(WIFI_POWER_15dBm);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
   WiFi.setAutoReconnect(true);
 
   if (hasPlaceholderCredentials()) {

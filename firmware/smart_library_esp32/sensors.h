@@ -6,18 +6,24 @@
 // ============================================================================
 // MODUL SENSOR & BUS (RFID-RC522 / MFRC522 SPI 13,56 MHz + I2C OLED + DHT11)
 // ----------------------------------------------------------------------------
-// - Mengelola inisialisasi bus I2C 100 kHz untuk OLED dan diagnostik alamat
+// - Mengelola inisialisasi bus I2C 400 kHz untuk OLED dan diagnostik alamat
 // - Membaca UID fisik statis e-KTP (4-7 byte) & tag RFID buku via SPI RC522
 // - Menerapkan proteksi kartu tertahan & debounce 3 detik anti tap ganda
 // - Membaca suhu (°C) dan kelembapan relatif (% RH) dari sensor DHT11
 // ============================================================================
 
 namespace Sensors {
-  // Inisialisasi Wire (GPIO 27/14 @ 100 kHz) dan cetak hasil I2C Scanner ke Serial
+  // Inisialisasi Wire (GPIO 27/14 @ 400 kHz) dan cetak hasil I2C Scanner ke Serial
   void initI2CBus();
 
-  // Inisialisasi modul RFID-RC522 (SPI via GPIO Matrix) & set gain antena maksimum
+  // Tahan modul RFID-RC522 dalam mode hard power-down (RST LOW) selama kalibrasi Wi-Fi boot
+  void holdRfidPowerDown();
+
+  // Inisialisasi modul RFID-RC522 (SPI via GPIO Matrix) & gain antena adaptif (38/48/33 dB)
   bool initRfid();
+
+  // Verifikasi kesehatan SPI, register RF, dan antena RC522 (re-init otomatis bila ter-reset)
+  bool verifyRfidHealth();
 
   // Status kesiapan modul RFID-RC522 terkini (termasuk hasil auto-retry)
   bool isRfidReady();

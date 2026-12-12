@@ -14,7 +14,7 @@
 // ============================================================================
 
 namespace DisplayOled {
-  // Inisialisasi OLED SSD1306 pada alamat 0x3C (I2C dijaga tetap 100 kHz)
+  // Inisialisasi OLED SSD1306 pada alamat 0x3C (I2C Fast Mode 400 kHz)
   bool init();
 
   // Menampilkan animasi logo pembuka saat ESP32 baru dinyalakan

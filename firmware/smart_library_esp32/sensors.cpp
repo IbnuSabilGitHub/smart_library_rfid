@@ -15,6 +15,25 @@ namespace {
   uint32_t lastRfidPollMs      = 0;
   uint32_t lastRfidRetryInitMs = 0;
   uint32_t lastRfidHealthMs    = 0;
+  uint32_t lastReadFailLogMs   = 0;
+
+  constexpr MFRC522::PCD_RxGain RFID_GAIN_STEPS[] = {
+    MFRC522::RxGain_38dB,  // Seimbang untuk stiker & e-KTP jarak normal
+    MFRC522::RxGain_48dB,  // Sensitivitas maksimum untuk e-KTP lemah
+    MFRC522::RxGain_33dB   // Anti-saturasi untuk stiker tipis jarak sangat rapat
+  };
+  constexpr uint8_t RFID_GAIN_COUNT = sizeof(RFID_GAIN_STEPS) / sizeof(RFID_GAIN_STEPS[0]);
+  uint8_t currentGainIdx = 0;
+
+  bool wakeupTag(MFRC522& reader) {
+    byte bufferATQA[2];
+    byte bufferSize = sizeof(bufferATQA);
+    reader.PCD_WriteRegister(MFRC522::TxModeReg, 0x00);
+    reader.PCD_WriteRegister(MFRC522::RxModeReg, 0x00);
+    reader.PCD_WriteRegister(MFRC522::ModWidthReg, 0x26);
+    const MFRC522::StatusCode status = reader.PICC_WakeupA(bufferATQA, &bufferSize);
+    return (status == MFRC522::STATUS_OK || status == MFRC522::STATUS_COLLISION);
+  }
 
   // State proteksi kartu menempel & debounce tap ganda (3 detik)
   char     lastSightingUid[24] = {0};
@@ -46,8 +65,10 @@ void initI2CBus() {
   delay(50);
 
   Serial.println(F("--------------------------------------------------"));
-  Serial.printf("[I2C] Memindai perangkat pada GPIO %u (SDA) / %u (SCL) @ 100 kHz...\n",
-                Pins::I2C_SDA, Pins::I2C_SCL);
+  Serial.printf("[I2C] Memindai perangkat pada GPIO %u (SDA) / %u (SCL) @ %lu kHz...\n",
+                Pins::I2C_SDA,
+                Pins::I2C_SCL,
+                static_cast<unsigned long>(HardwareConfig::I2C_CLOCK_HZ / 1000UL));
 
   uint8_t foundCount = 0;
   for (uint8_t addr = 0x08; addr < 0x78; addr++) {
@@ -67,29 +88,74 @@ void initI2CBus() {
   Serial.println(F("--------------------------------------------------"));
 }
 
+void holdRfidPowerDown() {
+  pinMode(Pins::RFID_RST, OUTPUT);
+  digitalWrite(Pins::RFID_RST, LOW);
+  rfidInitialized = false;
+}
+
 bool initRfid() {
   SPI.begin(Pins::SPI_SCK, Pins::SPI_MISO, Pins::SPI_MOSI, Pins::RFID_SS);
+
+  // Pegang pin RST secara aktif agar tidak mengambang dan reset hardware bersih
+  pinMode(Pins::RFID_RST, OUTPUT);
+  digitalWrite(Pins::RFID_RST, LOW);
+  delay(10);
+  digitalWrite(Pins::RFID_RST, HIGH);
+  delay(50);
 
   if (rfidReader == nullptr) {
     rfidReader = new MFRC522(Pins::RFID_SS, Pins::RFID_RST);
   }
 
   rfidReader->PCD_Init();
+  rfidReader->PCD_AntennaOn();
+  currentGainIdx = 0;
+  rfidReader->PCD_SetAntennaGain(RFID_GAIN_STEPS[currentGainIdx]);
   delay(10);
 
   const byte version = rfidReader->PCD_ReadRegister(MFRC522::VersionReg);
-  if (version == 0x00 || version == 0xFF) {
+  const byte txCtrl  = rfidReader->PCD_ReadRegister(MFRC522::TxControlReg);
+  const byte txAsk   = rfidReader->PCD_ReadRegister(MFRC522::TxASKReg);
+  const byte rfCfg   = rfidReader->PCD_ReadRegister(MFRC522::RFCfgReg);
+
+  if (version == 0x00 || version == 0xFF || (txCtrl & 0x03) != 0x03) {
     rfidInitialized = false;
-    Serial.printf("[RFID] RC522 tidak terdeteksi (VersionReg=0x%02X)! Cek kabel SPI (SDA=23, SCK=19, MOSI=18, MISO=5, RST=4) & daya 3.3V.\n",
-                  version);
+    Serial.printf(
+        "[RFID] RC522 tidak siap (Ver=0x%02X, TxCtrl=0x%02X, TxASK=0x%02X, RFCfg=0x%02X)! Cek kabel SPI (SDA=23, SCK=19, MOSI=18, MISO=5, RST=4) & daya 3.3V.\n",
+        version, txCtrl, txAsk, rfCfg);
     return false;
   }
 
-  // Maksimalkan gain penerima RC522 agar pembacaan UID e-KTP lebih stabil
-  rfidReader->PCD_SetAntennaGain(MFRC522::RxGain_max);
-  Serial.printf("[RFID] Modul MFRC522 terdeteksi (VersionReg=0x%02X, Gain=MAX 48dB)\n", version);
+  Serial.printf("[RFID] Modul MFRC522 siap (Ver=0x%02X, TxCtrl=0x%02X, TxASK=0x%02X, RFCfg=0x%02X)\n",
+                version, txCtrl, txAsk, rfCfg);
 
   rfidInitialized  = true;
+  lastRfidHealthMs = millis();
+  return true;
+}
+
+bool verifyRfidHealth() {
+  if (!rfidInitialized || rfidReader == nullptr) {
+    return initRfid();
+  }
+
+  const byte version = rfidReader->PCD_ReadRegister(MFRC522::VersionReg);
+  if (version == 0x00 || version == 0xFF) {
+    Serial.printf("[RFID] Koneksi RC522 terputus (VersionReg=0x%02X)! Menjadwalkan re-init.\n", version);
+    rfidInitialized     = false;
+    lastRfidRetryInitMs = millis();
+    return false;
+  }
+
+  const byte txCtrl = rfidReader->PCD_ReadRegister(MFRC522::TxControlReg);
+  const byte txAsk  = rfidReader->PCD_ReadRegister(MFRC522::TxASKReg);
+  if ((txCtrl & 0x03) != 0x03 || txAsk != 0x40) {
+    Serial.printf("[RFID] RC522 reset/antena mati (TxCtrl=0x%02X, TxASK=0x%02X)! Re-init...\n",
+                  txCtrl, txAsk);
+    return initRfid();
+  }
+
   lastRfidHealthMs = millis();
   return true;
 }
@@ -131,14 +197,9 @@ bool pollRfidTag(uint32_t nowMs, RfidTagInfo& outTag) {
     return false;
   }
 
-  // Cek kesehatan koneksi SPI RC522 secara berkala agar kabel longgar terdeteksi
+  // Cek kesehatan koneksi SPI & antena RC522 secara berkala agar reset diam-diam terdeteksi
   if (nowMs - lastRfidHealthMs >= TimingConfig::RFID_HEALTH_CHECK_MS) {
-    lastRfidHealthMs = nowMs;
-    const byte version = rfidReader->PCD_ReadRegister(MFRC522::VersionReg);
-    if (version == 0x00 || version == 0xFF) {
-      Serial.printf("[RFID] Koneksi RC522 terputus (VersionReg=0x%02X)! Menjadwalkan re-init.\n", version);
-      rfidInitialized     = false;
-      lastRfidRetryInitMs = nowMs;
+    if (!verifyRfidHealth()) {
       return false;
     }
   }
@@ -148,11 +209,31 @@ bool pollRfidTag(uint32_t nowMs, RfidTagInfo& outTag) {
   }
   lastRfidPollMs = nowMs;
 
-  if (!rfidReader->PICC_IsNewCardPresent()) {
+  rfidReader->PCD_SetAntennaGain(RFID_GAIN_STEPS[currentGainIdx]);
+  if (!wakeupTag(*rfidReader)) {
+    currentGainIdx = (currentGainIdx + 1U) % RFID_GAIN_COUNT;
     return false;
   }
 
-  if (!rfidReader->PICC_ReadCardSerial()) {
+  bool readOk = rfidReader->PICC_ReadCardSerial();
+  if (!readOk) {
+    for (uint8_t attempt = 1; attempt < RFID_GAIN_COUNT && !readOk; attempt++) {
+      rfidReader->PICC_HaltA();
+      rfidReader->PCD_StopCrypto1();
+      currentGainIdx = (currentGainIdx + 1U) % RFID_GAIN_COUNT;
+      rfidReader->PCD_SetAntennaGain(RFID_GAIN_STEPS[currentGainIdx]);
+      if (wakeupTag(*rfidReader)) {
+        readOk = rfidReader->PICC_ReadCardSerial();
+      }
+    }
+  }
+  if (!readOk) {
+    rfidReader->PICC_HaltA();
+    rfidReader->PCD_StopCrypto1();
+    if (lastReadFailLogMs == 0 || (nowMs - lastReadFailLogMs) >= 1000UL) {
+      lastReadFailLogMs = nowMs;
+      Serial.println(F("[RFID] Tag terdeteksi (ATQA OK), gagal baca UID — tahan kartu rata di antena."));
+    }
     return false;
   }
 

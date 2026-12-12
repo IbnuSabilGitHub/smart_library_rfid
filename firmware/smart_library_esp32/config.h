@@ -30,8 +30,8 @@ namespace Pins {
 namespace HardwareConfig {
   constexpr uint32_t SERIAL_BAUD_RATE     = 115200UL;
 
-  // Kecepatan bus I2C dijaga tetap 100 kHz agar OLED stabil di kabel jumper
-  constexpr uint32_t I2C_CLOCK_HZ         = 100000UL;
+  // Naikkan bus I2C ke Fast Mode 400 kHz agar render OLED singkat (~24 ms) dan polling RFID lebih responsif
+  constexpr uint32_t I2C_CLOCK_HZ         = 400000UL;
   constexpr uint8_t  I2C_ADDR_OLED        = 0x3C;
 
   // Ukuran layar OLED 0.96" SSD1306
@@ -57,14 +57,14 @@ namespace TimingConfig {
   constexpr uint32_t SYNC_INTERVAL_MS         = 2000UL;   // Interval GET /api/device/sync normal
   constexpr uint32_t SYNC_BACKOFF_MS          = 4000UL;   // Interval coba ulang sync bila server tak terjangkau
   constexpr uint32_t DHT_INTERVAL_MS          = 5000UL;   // Interval baca DHT11 & POST telemetri
-  constexpr uint32_t RFID_POLL_INTERVAL_MS    = 80UL;     // Interval polling SPI RC522
+  constexpr uint32_t RFID_POLL_INTERVAL_MS    = 35UL;     // Interval polling SPI RC522
   constexpr uint32_t RFID_HEALTH_CHECK_MS     = 10000UL;  // Cek kesehatan VersionReg RC522 saat runtime
   constexpr uint32_t RFID_SAME_HOLD_MS        = 600UL;    // Penahan selama kartu masih menempel
   constexpr uint32_t RFID_DEBOUNCE_MS         = 3000UL;   // Proteksi tap ganda UID sama (< 3 dtk)
   constexpr uint32_t BORROW_SESSION_MS        = 15000UL;  // Timeout menunggu tap buku (15 dtk)
   constexpr uint32_t FEEDBACK_DISPLAY_MS      = 3500UL;   // Durasi tampil pesan transaksi di OLED
   constexpr uint32_t LED_SOLID_HOLD_MS        = 3000UL;   // Durasi nyala LED transaksi (3 dtk)
-  constexpr uint32_t OLED_REFRESH_MS          = 150UL;    // Interval penyegaran layar OLED (~6.6 FPS, aman di I2C 100 kHz)
+  constexpr uint32_t OLED_REFRESH_MS          = 200UL;    // Interval penyegaran layar OLED (~5 FPS, hemat waktu loop SPI)
   constexpr uint16_t HTTP_CONNECT_TIMEOUT_MS  = 1200U;    // Timeout koneksi TCP ke server (LAN lokal)
   constexpr uint16_t HTTP_RESPONSE_TIMEOUT_MS = 2000U;    // Timeout tunggu respon HTTP
 }

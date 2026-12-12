@@ -9,7 +9,7 @@
 //   - secrets.example.h : Template Wi-Fi & API (salin menjadi secrets.h lokal)
 //   - app_types.h/.cpp  : Tipe data enum & struct SystemState bersama
 //   - actuators.h/.cpp  : Kendali Active Buzzer & LED non-blocking (millis)
-//   - sensors.h/.cpp    : Bus SPI RC522 (UID 4-7B), I2C OLED 100 kHz, & DHT11
+//   - sensors.h/.cpp    : Bus SPI RC522 (UID 4-7B), I2C OLED 400 kHz, & DHT11
 //   - display_oled.h/.cpp : Antarmuka layar OLED 0.96" I2C 128x64
 //   - api_client.h/.cpp : Wi-Fi auto-reconnect & HTTP REST Client (X-API-Key)
 // ============================================================================
@@ -302,7 +302,7 @@ namespace {
       return;
     }
 
-    // Render OLED dahulu (~94 ms I2C), baru mulai pola buzzer/LED agar durasi ketukan presisi
+    // Render OLED dahulu (~24 ms I2C 400 kHz), baru mulai pola buzzer/LED agar durasi ketukan presisi
     const OledIcon feedbackIcon = iconForScanAction(scan);
     if (scan.httpOk && scan.action == ScanAction::WAIT_BOOK && scan.activeMemberUid[0] != '\0') {
       startBorrowSession(scan.activeMemberUid, scan.activeMemberName, afterHttpMs);
@@ -334,16 +334,16 @@ void setup() {
 
   gState.usingPlaceholderSecrets = ApiClient::hasPlaceholderCredentials();
 
-  // 1. Siapkan aktuator (Buzzer & LED) ke posisi aman
+  // 1. Siapkan aktuator (Buzzer & LED) ke posisi aman dan tahan RC522 power-down saat Wi-Fi boot
   Actuators::init();
+  Sensors::holdRfidPowerDown();
 
-  // 2. Siapkan bus I2C 100 kHz (OLED 0x3C), RFID-RC522 (SPI), dan sensor DHT11
+  // 2. Siapkan bus I2C (OLED 0x3C) dan sensor DHT11 terlebih dahulu (RC522 menyala setelah Wi-Fi)
   Sensors::initI2CBus();
   gState.oledReady = DisplayOled::init();
   DisplayOled::playBootSplash();
   DisplayOled::showBootProgress(20UL, false);
 
-  gState.rfidReady = Sensors::initRfid();
   Sensors::initDht();
   DisplayOled::showBootProgress(40UL, false);
 
@@ -351,6 +351,10 @@ void setup() {
   gState.wifiConnected = ApiClient::connectWifiAtBoot(
       TimingConfig::WIFI_BOOT_WAIT_MS,
       onWifiBootTick);
+
+  // Baru nyalakan antena RF RC522 setelah lonjakan kalibrasi Wi-Fi selesai (cegah brownout boot-loop)
+  delay(80);
+  gState.rfidReady = Sensors::initRfid();
 
   // 4. Wajib cek & sync dengan Website server sebelum dinyatakan siap operasional
   if (gState.wifiConnected) {
